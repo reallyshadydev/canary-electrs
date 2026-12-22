@@ -6,7 +6,10 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
-use canary_consensus::{is_coinbase, Block, Header, Script, Tx, Witness};
+use canary_consensus::{
+    is_coinbase, lottery_odds, split_subsidy, subsidy, Block, Header, NetworkParams, Script, Tx,
+    Witness, HALVING_INTERVAL, MAIN_SUPPLY_FEATHERS, TAIL_SUBSIDY,
+};
 use serde_json::{json, Value};
 
 use crate::{
@@ -20,6 +23,11 @@ const MAX_BLOCKS_PAGE: u64 = 25;
 const MAX_BLOCK_TXS: usize = 500;
 const MAX_ADDRESS_PAGE: usize = 50;
 const MAX_MEMPOOL_LIST: usize = 100;
+const MAX_CHART_BLOCKS: u64 = 2_000;
+const MAX_RICH_LIST: usize = 200;
+const MAX_MINER_WINDOW: u64 = 100_000;
+const TXS_PAGE: usize = 25;
+const DAY_MS: u64 = 86_400_000;
 
 pub(crate) struct Explorer<'a> {
     pub tracker: &'a Tracker,
@@ -65,6 +73,14 @@ impl Explorer<'_> {
             ),
             "canary.mempool" => self.mempool(),
             "canary.search" => self.search(&param_str(params, 0)?),
+            "canary.overview" => self.overview(),
+            "canary.chart" => self.chart(
+                param(params, 0).and_then(Value::as_str).unwrap_or("days"),
+                param_u64(params, 1)?,
+            ),
+            "canary.miners" => self.miners(param_u64(params, 0)?.unwrap_or(1_000)),
+            "canary.richlist" => self.richlist(param_u64(params, 0)?.unwrap_or(100) as usize),
+            "canary.txs" => self.recent_txs(param_u64(params, 0)?.unwrap_or(0) as usize),
             _ => bail!("unknown method {}", method),
         }
     }
@@ -188,6 +204,9 @@ impl Explorer<'_> {
             "txs": txs,
             "txs_shown": txs.len(),
             "reward": self.coinbase_summary(&block)["reward"],
+            "miner": self.coinbase_summary(&block)["miner"],
+            "fees": self.tracker.index().block_stats(height, height)?.first().map(|(_, s)| s.fees),
+            "difficulty": lottery_odds(&header.lottery_target),
         }))
     }
 
@@ -431,6 +450,345 @@ impl Explorer<'_> {
             return Ok(json!({"type": "tx", "txid": hash}));
         }
         bail!("nothing found for {}", q)
+    }
+}
+
+impl Explorer<'_> {
+    fn params(&self) -> NetworkParams {
+        match self.hrp {
+            canary_consensus::MAINNET_HRP => NetworkParams::mainnet_draft(),
+            canary_consensus::TESTNET_HRP => NetworkParams::testnet(),
+            _ => NetworkParams::devnet(),
+        }
+    }
+
+    /// Stats summed over blocks `from..=to`. Intervals use the parent of `from`.
+    fn window(&self, from: u64, to: u64) -> Result<Value> {
+        let rows = self.tracker.index().block_stats(from, to)?;
+        let first_time = if from > 0 {
+            self.header_at(from - 1)?.1.time
+        } else {
+            self.header_at(0)?.1.time
+        };
+        let last_time = self.header_at(to)?.1.time;
+        let blocks = to + 1 - from;
+        let span = last_time.saturating_sub(first_time);
+        let counted = if from > 0 {
+            blocks
+        } else {
+            blocks.saturating_sub(1)
+        };
+        let mut txs = 0u64;
+        let mut volume = 0u64;
+        let mut fees = 0u64;
+        let mut size = 0u64;
+        for (_, st) in &rows {
+            txs += u64::from(st.txs.saturating_sub(1));
+            volume += st.volume;
+            fees += st.fees;
+            size += u64::from(st.size);
+        }
+        Ok(json!({
+            "from": from,
+            "to": to,
+            "blocks": blocks,
+            "span_ms": span,
+            "avg_interval_ms": span.checked_div(counted),
+            "txs": txs,
+            "volume": volume,
+            "fees": fees,
+            "bytes": size,
+            "complete": rows.len() as u64 == blocks,
+        }))
+    }
+
+    /// Lowest height whose time is at or after `since`.
+    fn height_since(&self, since: u64) -> Result<u64> {
+        let tip = self.tip_height()?;
+        let mut height = tip;
+        while height > 0 && self.header_at(height - 1)?.1.time >= since {
+            height -= 1;
+        }
+        Ok(height)
+    }
+
+    fn overview(&self) -> Result<Value> {
+        let tip = self.tip_height()?;
+        let (hash, header, _) = self.header_at(tip)?;
+        let params = self.params();
+        let next = tip + 1;
+        let era = next / HALVING_INTERVAL;
+        let next_halving = (era + 1) * HALVING_INTERVAL;
+        let next_subsidy = subsidy(next);
+        let (winner, bounty, ladder) = split_subsidy(next_subsidy);
+        // Every subsidy so far, genesis included (its output is unspendable).
+        let issued: u128 = (0..=tip).map(|h| u128::from(subsidy(h))).sum();
+        let index = self.tracker.index();
+        let day_from = self.height_since(header.time.saturating_sub(DAY_MS))?;
+        let week_from = self.height_since(header.time.saturating_sub(7 * DAY_MS))?;
+        let mempool = self.tracker.mempool();
+        let mem_bytes: usize = mempool.entries().map(|e| e.size).sum();
+        Ok(json!({
+            "network": params.name,
+            "height": tip,
+            "hash": hash,
+            "time": header.time,
+            "dimension": header.dimension,
+            "f_millis": header.f_millis,
+            "difficulty": lottery_odds(&header.lottery_target),
+            "lottery_target": Hash32::from(header.lottery_target),
+            "target_spacing_ms": params.target_spacing_ms,
+            "coinbase_maturity": params.coinbase_maturity,
+            "max_block_bytes": params.max_block_bytes,
+            "relay_fee_per_byte": params.relay_fee_feathers_per_byte,
+            "reward": {
+                "next_subsidy": next_subsidy,
+                "winner": winner,
+                "bounty": bounty,
+                "ladder": ladder,
+                "tail": TAIL_SUBSIDY,
+            },
+            "halving": {
+                "interval": HALVING_INTERVAL,
+                "era": era,
+                "next_height": next_halving,
+                "blocks_left": next_halving - next,
+            },
+            "supply": {
+                "issued": issued.to_string(),
+                "main_cap": MAIN_SUPPLY_FEATHERS.to_string(),
+                "tail_per_block": TAIL_SUBSIDY,
+            },
+            "windows": {
+                "last_100": self.window(tip.saturating_sub(99), tip)?,
+                "last_24h": self.window(day_from.min(tip), tip)?,
+                "last_7d": self.window(week_from.min(tip), tip)?,
+            },
+            "totals": {
+                "blocks": tip + 1,
+                "txs": index.tx_total()?,
+            },
+            "mempool": {"count": mempool.txids().len(), "bytes": mem_bytes},
+            "explorer_ready": index.explorer_ready()?,
+            "alarm": {
+                "amber": [params.amber_num, params.amber_den],
+                "red": [params.red_num, params.red_den],
+                "migration_window": params.migration_window,
+                "schemes": canary_primitives::SchemeId::all().iter().map(|scheme| {
+                    let dim = params.param_dim[*scheme as u8 as usize];
+                    let at = |num: u32, den: u32| (u64::from(dim) * u64::from(num)).div_ceil(u64::from(den.max(1)));
+                    json!({
+                        "scheme": scheme.to_string(),
+                        "param_dimension": dim,
+                        "amber_at": at(params.amber_num, params.amber_den),
+                        "red_at": at(params.red_num, params.red_den),
+                    })
+                }).collect::<Vec<_>>(),
+            },
+        }))
+    }
+
+    /// Chart series: per block (`blocks`, the newest `count`) or per UTC day.
+    fn chart(&self, kind: &str, count: Option<u64>) -> Result<Value> {
+        let tip = self.tip_height()?;
+        match kind {
+            "blocks" => {
+                let count = count.unwrap_or(500).clamp(10, MAX_CHART_BLOCKS);
+                let from = tip.saturating_sub(count - 1).max(1);
+                let stats: HashMap<u64, _> = self
+                    .tracker
+                    .index()
+                    .block_stats(from, tip)?
+                    .into_iter()
+                    .collect();
+                let mut prev_time = self.header_at(from - 1)?.1.time;
+                let mut rows = Vec::new();
+                for height in from..=tip {
+                    let header = self.header_at(height)?.1;
+                    let st = stats.get(&height);
+                    rows.push(json!([
+                        height,
+                        header.time,
+                        header.time.saturating_sub(prev_time),
+                        odds_f64(&header.lottery_target),
+                        header.dimension,
+                        st.map(|s| s.txs.saturating_sub(1)),
+                        st.map(|s| s.size),
+                        st.map(|s| s.fees),
+                    ]));
+                    prev_time = header.time;
+                }
+                Ok(json!({
+                    "kind": "blocks",
+                    "columns": ["height", "time", "interval_ms", "difficulty", "dimension", "txs", "size", "fees"],
+                    "rows": rows,
+                }))
+            }
+            "days" => {
+                let stats: HashMap<u64, _> = self
+                    .tracker
+                    .index()
+                    .block_stats(0, tip)?
+                    .into_iter()
+                    .collect();
+                // day -> (blocks, txs, volume, fees, bytes, difficulty sum, max dim, first, last time)
+                let mut days: Vec<(u64, [f64; 9])> = Vec::new();
+                for height in 1..=tip {
+                    let header = self.header_at(height)?.1;
+                    let day = header.time / DAY_MS * DAY_MS;
+                    if days.last().map(|d| d.0) != Some(day) {
+                        days.push((
+                            day,
+                            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, header.time as f64, 0.0],
+                        ));
+                    }
+                    let d = &mut days.last_mut().expect("pushed").1;
+                    d[0] += 1.0;
+                    if let Some(st) = stats.get(&height) {
+                        d[1] += f64::from(st.txs.saturating_sub(1));
+                        d[2] += st.volume as f64;
+                        d[3] += st.fees as f64;
+                        d[4] += f64::from(st.size);
+                    }
+                    d[5] += odds_f64(&header.lottery_target);
+                    d[6] = d[6].max(f64::from(header.dimension));
+                    d[8] = header.time as f64;
+                }
+                let rows: Vec<Value> = days
+                    .iter()
+                    .map(|(day, d)| {
+                        json!([
+                            day,
+                            d[0] as u64,
+                            d[1] as u64,
+                            d[2] as u64,
+                            d[3] as u64,
+                            d[4] as u64,
+                            d[5] / d[0],
+                            d[6] as u64,
+                        ])
+                    })
+                    .collect();
+                Ok(json!({
+                    "kind": "days",
+                    "columns": ["day", "blocks", "txs", "volume", "fees", "bytes", "difficulty", "max_dimension"],
+                    "rows": rows,
+                }))
+            }
+            other => bail!("unknown chart {:?}: use days or blocks", other),
+        }
+    }
+
+    /// Payout addresses of the newest `window` blocks (0 = all).
+    fn miners(&self, window: u64) -> Result<Value> {
+        let tip = self.tip_height()?;
+        let window = if window == 0 {
+            tip
+        } else {
+            window.min(MAX_MINER_WINDOW)
+        };
+        let from = tip.saturating_sub(window.saturating_sub(1)).max(1);
+        let index = self.tracker.index();
+        let mut by_miner: HashMap<Option<crate::types::ScriptHash>, (u64, u64, u64)> =
+            HashMap::new();
+        let rows = index.block_stats(from, tip)?;
+        for (height, st) in &rows {
+            let e = by_miner.entry(st.miner).or_insert((0, 0, 0));
+            e.0 += 1;
+            e.1 += st.reward;
+            e.2 = e.2.max(*height);
+        }
+        let total = rows.len() as u64;
+        let mut list: Vec<_> = by_miner.into_iter().collect();
+        list.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then(b.1 .2.cmp(&a.1 .2)));
+        let mut out = Vec::new();
+        for (sh, (blocks, reward, last)) in list.into_iter().take(50) {
+            let address = match sh {
+                Some(sh) => index.address_of(&sh)?,
+                None => None,
+            };
+            out.push(json!({
+                "address": address,
+                "blocks": blocks,
+                "share": if total > 0 { blocks as f64 / total as f64 } else { 0.0 },
+                "reward": reward,
+                "last_height": last,
+            }));
+        }
+        Ok(json!({"from": from, "to": tip, "blocks": total, "miners": out}))
+    }
+
+    fn richlist(&self, limit: usize) -> Result<Value> {
+        let limit = limit.clamp(1, MAX_RICH_LIST);
+        let index = self.tracker.index();
+        let balances = index.balances()?;
+        let holders = balances.len();
+        let total: u64 = balances.values().map(|(v, _)| *v).sum();
+        let mut list: Vec<_> = balances.into_iter().collect();
+        list.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then(a.0 .0.cmp(&b.0 .0)));
+        let mut rows = Vec::new();
+        for (sh, (balance, outputs)) in list.into_iter().take(limit) {
+            rows.push(json!({
+                "address": index.address_of(&sh)?,
+                "balance": balance,
+                "outputs": outputs,
+                "share": if total > 0 { balance as f64 / total as f64 } else { 0.0 },
+            }));
+        }
+        Ok(json!({
+            "height": self.tip_height()?,
+            "holders": holders,
+            "total": total,
+            "rows": rows,
+        }))
+    }
+
+    fn recent_txs(&self, offset: usize) -> Result<Value> {
+        let index = self.tracker.index();
+        let total = index.tx_total()?;
+        let mut rows = Vec::new();
+        for r in index.recent_txs(offset.min(100_000), TXS_PAGE)? {
+            let Some((tx, size, _)) = self.fetch_tx(r.txid)? else {
+                continue;
+            };
+            let out_total: u64 = tx.outputs.iter().map(|o| o.value).sum();
+            let mut in_total = Some(0u64);
+            for input in &tx.inputs {
+                match index.prevout(&input.prev.txid.into(), input.prev.vout)? {
+                    Some(p) => in_total = in_total.map(|t| t + p.value),
+                    None => in_total = None,
+                }
+            }
+            let to = tx
+                .outputs
+                .iter()
+                .find_map(|o| script_address(self.hrp, &o.script));
+            rows.push(json!({
+                "txid": r.txid,
+                "height": r.height,
+                "time": self.header_at(u64::from(r.height))?.1.time,
+                "inputs": tx.inputs.len(),
+                "outputs": tx.outputs.len(),
+                "total_out": out_total,
+                "fee": in_total.and_then(|i| i.checked_sub(out_total)),
+                "size": size,
+                "to": to,
+            }));
+        }
+        Ok(json!({"total": total, "offset": offset, "txs": rows}))
+    }
+}
+
+/// Expected lottery tickets per block, `2^256 / target`, as a float for charts.
+fn odds_f64(target: &canary_primitives::Hash) -> f64 {
+    let t = target
+        .0
+        .iter()
+        .fold(0f64, |acc, b| acc * 256.0 + f64::from(*b));
+    if t == 0.0 {
+        0.0
+    } else {
+        2f64.powi(256) / t
     }
 }
 

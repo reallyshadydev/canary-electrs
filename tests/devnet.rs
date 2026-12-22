@@ -386,6 +386,52 @@ fn devnet_end_to_end() {
     let mem = el.call("canary.mempool", json!([]));
     assert!(mem["count"].is_u64());
 
+    // Chain overview, recent transactions, rich list, miners and charts.
+    let ov = el.call("canary.overview", json!([]));
+    assert_eq!(ov["height"].as_u64(), Some(a.height()));
+    assert_eq!(ov["totals"]["txs"], 1, "{ov}");
+    assert_eq!(
+        ov["reward"]["next_subsidy"].as_u64(),
+        Some(canary_consensus::subsidy(a.height() + 1))
+    );
+    assert_eq!(ov["explorer_ready"], true);
+    assert!(
+        ov["windows"]["last_100"]["avg_interval_ms"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(ov["windows"]["last_100"]["txs"], 1);
+    assert_eq!(ov["alarm"]["schemes"].as_array().unwrap().len(), 4);
+    let recent = el.call("canary.txs", json!([0]));
+    assert_eq!(recent["total"], 1);
+    assert_eq!(recent["txs"][0]["txid"], txid.as_str());
+    assert_eq!(recent["txs"][0]["fee"], tx["fee"]);
+    let rich = el.call("canary.richlist", json!([10]));
+    assert!(rich["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["address"] == bob.as_str() && r["balance"] == 150_000_000u64));
+    let miners = el.call("canary.miners", json!([0]));
+    assert_eq!(miners["miners"][0]["address"], miner.as_str());
+    assert_eq!(miners["blocks"].as_u64(), Some(a.height()));
+    let with_fee = el.call("canary.block", json!([height]));
+    assert_eq!(with_fee["fees"], tx["fee"]);
+    let per_block = el.call("canary.chart", json!(["blocks", 20]));
+    assert_eq!(
+        per_block["rows"].as_array().unwrap().last().unwrap()[0].as_u64(),
+        Some(a.height())
+    );
+    let per_day = el.call("canary.chart", json!(["days"]));
+    let day_txs: u64 = per_day["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r[2].as_u64().unwrap())
+        .sum();
+    assert_eq!(day_txs, 1);
+
     // A broadcast through electrs reaches the node.
     let bad = el.raw("blockchain.transaction.broadcast", json!(["00ff"]));
     assert!(bad["error"].is_object(), "{bad}");

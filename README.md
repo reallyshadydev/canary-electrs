@@ -74,7 +74,9 @@ echo '{"id":1,"method":"blockchain.address.get_balance","params":["canary1..."]}
 
 `explorer/` is a small web explorer on top of canary-electrs: blocks, transactions (inputs with addresses, what spent each output), address pages with balance and history, mempool, and a search box.
 
-- canary-electrs answers read-only `canary.*` methods for it: `canary.tip`, `canary.blocks [start, count]`, `canary.block <height|hash>`, `canary.tx <txid>`, `canary.address <address> [offset, limit]`, `canary.mempool`, `canary.search <text>`.
+- canary-electrs answers read-only `canary.*` methods for it: `canary.tip`, `canary.overview`, `canary.blocks [start, count]`, `canary.block <height|hash>`, `canary.tx <txid>`, `canary.txs [offset]`, `canary.address <address> [offset, limit]`, `canary.mempool`, `canary.miners [window]`, `canary.richlist [limit]`, `canary.chart days|blocks [count]`, `canary.search <text>`.
+- For these it keeps three extra tables: per-block stats (size, fees, volume, payout address), confirmed non-coinbase transactions, and the address text of each script hash. An index made by an older version fills them in once, a batch at a time, after it reaches the tip.
+- `--node-explorer host:port` points the web server at a Canary node started with `--explorer host:port`, for supply, the canary alarm, honeypot bounties and the hashrate estimate. `--labels file.json` names known addresses (`{"canary1…": "name"}`).
 - `explorer/canary_explorer.py` (Python 3.8+, standard library only) serves the pages and a JSON API under `/api/`. It talks only to electrs, never to a node, and holds no credentials. It rate-limits each client IP, caches for a few seconds, and sends a strict Content-Security-Policy.
 
 ```sh

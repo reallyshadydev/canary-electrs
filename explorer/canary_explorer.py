@@ -19,6 +19,7 @@ import re
 import socket
 import threading
 import time
+import urllib.request
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
@@ -127,10 +128,43 @@ class RateLimit:
             return True
 
 
+def load_labels(path):
+    """Optional address labels: {"canary1...": "name"}. Bad entries are skipped."""
+    if not path:
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return {
+        k.strip().lower(): str(v)[:40]
+        for k, v in raw.items()
+        if isinstance(k, str) and ADDRESS.match(k.strip().lower())
+    }
+
+
 class Api:
-    def __init__(self, electrum):
+    def __init__(self, electrum, node_explorer=None, labels=None):
         self.el = electrum
+        self.node_explorer = node_explorer
+        self.labels = labels or {}
         self.cache = Cache()
+
+    def node_view(self):
+        """The node's own read-only chain view (supply, alarm, honeypots, hashrate)."""
+        if not self.node_explorer:
+            return None
+        def fetch():
+            url = f"http://{self.node_explorer[0]}:{self.node_explorer[1]}/api/explorer"
+            with urllib.request.urlopen(url, timeout=10) as res:
+                view = json.loads(res.read(2_000_000))
+            keep = ("supply", "ladder", "honeypots", "hashrate", "maturity", "height")
+            return {k: view.get(k) for k in keep}
+        try:
+            return self.cached("nodeview", 15, fetch)
+        except (OSError, ValueError):
+            return None
 
     def cached(self, key, ttl, fn):
         value = self.cache.get(key)
@@ -174,6 +208,35 @@ class Api:
                 f"addr:{address}:{offset}", 3,
                 lambda: self.el.call("canary.address", address, int(offset), 25),
             )
+        if parts == ["overview"]:
+            def build():
+                data = self.el.call("canary.overview")
+                data["node"] = self.node_view()
+                return data
+            return self.cached("overview", 5, build)
+        if parts == ["chart"]:
+            kind = q("kind", "days")
+            if kind not in ("days", "blocks"):
+                raise ValueError("kind is days or blocks")
+            count = q("count", "500")
+            if not DIGITS.match(count):
+                raise ValueError("count must be a number")
+            count = max(10, min(2000, int(count)))
+            return self.cached(f"chart:{kind}:{count}", 30, lambda: self.el.call("canary.chart", kind, count))
+        if parts == ["miners"]:
+            window = q("window", "1000")
+            if window not in ("100", "1000", "10000", "0"):
+                raise ValueError("window is 100, 1000, 10000 or 0 (all)")
+            return self.cached(f"miners:{window}", 30, lambda: self.el.call("canary.miners", int(window)))
+        if parts == ["richlist"]:
+            return self.cached("richlist", 60, lambda: self.el.call("canary.richlist", 100))
+        if parts == ["txs"]:
+            offset = q("offset", "0")
+            if not DIGITS.match(offset) or int(offset) > 100000:
+                raise ValueError("offset must be a number up to 100000")
+            return self.cached(f"txs:{offset}", 5, lambda: self.el.call("canary.txs", int(offset)))
+        if parts == ["labels"]:
+            return self.labels
         if parts == ["mempool"]:
             return self.cached("mempool", 3, lambda: self.el.call("canary.mempool"))
         if parts == ["search"]:
@@ -264,10 +327,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--listen", default="127.0.0.1:8095")
     parser.add_argument("--electrum", default="127.0.0.1:50021")
+    parser.add_argument("--node-explorer", default=None,
+                        help="host:port of a Canary node's read-only --explorer (supply, alarm, bounties)")
+    parser.add_argument("--labels", default=None, help="JSON file of address labels")
     parser.add_argument("--trust-proxy", action="store_true",
                         help="use X-Real-IP from a local reverse proxy for rate limits")
     args = parser.parse_args()
-    api = Api(Electrum(addr(args.electrum)))
+    node = addr(args.node_explorer) if args.node_explorer else None
+    api = Api(Electrum(addr(args.electrum)), node, load_labels(args.labels))
     server = ThreadingHTTPServer(addr(args.listen), make_handler(api, RateLimit(), args.trust_proxy))
     server.daemon_threads = True
     print(f"canary explorer on http://{args.listen}/ using electrs at {args.electrum}", flush=True)

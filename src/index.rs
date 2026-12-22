@@ -7,12 +7,18 @@
 //! - `txout`:    txid ++ vout -> scripthash (zero if no address) ++ value ++ height
 //! - `spent`:    txid ++ vout -> spending txid ++ height
 //! - `undo`:     height -> every key that block added, to roll it back on a reorg
+//! - `blockstats`: height -> size, counts, reward, fees, volume and payout (explorer)
+//! - `txs`:      height ++ tx position -> txid, for non-coinbase transactions (explorer)
+//! - `addresses`: scripthash -> address text, to show rich-list rows (explorer)
+//!
+//! Indexes made before the explorer tables are filled in once by a backfill
+//! that runs a batch at a time after the index reaches the tip.
 
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use canary_consensus::{is_coinbase, Block};
-use redb::{Database, ReadableTable, TableDefinition};
+use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 
 use crate::{
     daemon::Daemon,
@@ -27,11 +33,19 @@ const TXOUT: TableDefinition<&[u8], &[u8]> = TableDefinition::new("txout");
 const SPENT: TableDefinition<&[u8], &[u8]> = TableDefinition::new("spent");
 const UNDO: TableDefinition<u64, &[u8]> = TableDefinition::new("undo");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+const BLOCKSTATS: TableDefinition<u64, &[u8]> = TableDefinition::new("blockstats");
+const TXS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("txs");
+const ADDRESSES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("addresses");
+
+/// Next height the explorer backfill fills, and the height it stops at.
+const META_BACKFILL_NEXT: &str = "explorer_backfill_next";
+const META_BACKFILL_END: &str = "explorer_backfill_end";
 
 const T_FUNDING: u8 = 1;
 const T_SPENDING: u8 = 2;
 const T_TXOUT: u8 = 3;
 const T_SPENT: u8 = 4;
+const T_TXS: u8 = 5;
 
 /// Blocks indexed per sync call (and per database commit). Each call returns
 /// after one batch, so the server answers requests during a long catch-up.
@@ -50,6 +64,63 @@ pub struct Funding {
     pub txid: Txid,
     pub vout: u32,
     pub value: u64,
+}
+
+/// Per-block figures for the explorer. `reward` is the coinbase total
+/// (subsidy plus fees), `volume` what non-coinbase transactions paid out, and
+/// `miner` the first coinbase output that has an address.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlockStats {
+    pub size: u32,
+    pub txs: u32,
+    pub inputs: u32,
+    pub outputs: u32,
+    pub reward: u64,
+    pub fees: u64,
+    pub volume: u64,
+    pub miner: Option<ScriptHash>,
+}
+
+impl BlockStats {
+    const LEN: usize = 4 * 4 + 8 * 3 + 32;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::LEN);
+        for v in [self.size, self.txs, self.inputs, self.outputs] {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        for v in [self.reward, self.fees, self.volume] {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        out.extend_from_slice(&self.miner.unwrap_or_default().0);
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != Self::LEN {
+            return None;
+        }
+        let u64_at = |i: usize| u64::from_be_bytes(bytes[i..i + 8].try_into().expect("8 bytes"));
+        let miner = Hash32::from_slice(&bytes[40..72]).expect("32 bytes");
+        Some(Self {
+            size: be32(&bytes[0..4]),
+            txs: be32(&bytes[4..8]),
+            inputs: be32(&bytes[8..12]),
+            outputs: be32(&bytes[12..16]),
+            reward: u64_at(16),
+            fees: u64_at(24),
+            volume: u64_at(32),
+            miner: (miner != Hash32::default()).then_some(miner),
+        })
+    }
+}
+
+/// A confirmed non-coinbase transaction, newest first in [`Index::recent_txs`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TxRef {
+    pub height: u32,
+    pub pos: u32,
+    pub txid: Txid,
 }
 
 /// A previous output, as the index knows it.
@@ -95,6 +166,9 @@ impl Index {
             txn.open_table(TXOUT)?;
             txn.open_table(SPENT)?;
             txn.open_table(UNDO)?;
+            txn.open_table(BLOCKSTATS)?;
+            txn.open_table(TXS)?;
+            txn.open_table(ADDRESSES)?;
             let mut meta = txn.open_table(META)?;
             let stored = meta.get("genesis")?.map(|v| v.value().to_vec());
             match stored {
@@ -132,6 +206,28 @@ impl Index {
             }
         }
         info!("index at {} has {} blocks", path.display(), headers.len());
+        {
+            // An index from before the explorer tables: fill them in later.
+            let txn = db.begin_write()?;
+            {
+                let mut meta = txn.open_table(META)?;
+                let started = meta.get(META_BACKFILL_END)?.is_some();
+                if !started {
+                    let stats_rows = txn.open_table(BLOCKSTATS)?.len()?;
+                    let end = if stats_rows == 0 {
+                        headers.len() as u64
+                    } else {
+                        0
+                    };
+                    meta.insert(META_BACKFILL_NEXT, 0u64.to_be_bytes().as_slice())?;
+                    meta.insert(META_BACKFILL_END, end.to_be_bytes().as_slice())?;
+                    if end > 0 {
+                        info!("explorer tables will be filled for blocks 0..{}", end);
+                    }
+                }
+            }
+            txn.commit()?;
+        }
         Ok(Self {
             db,
             hrp,
@@ -215,8 +311,120 @@ impl Index {
         }
         if changed {
             self.generation += 1;
+            return Ok(false);
         }
-        Ok(!changed)
+        // Explorer data is not used by Electrum methods, so filling it in
+        // does not bump the generation.
+        let backfilled = self.backfill(daemon, exit_flag)?;
+        Ok(!backfilled)
+    }
+
+    fn meta_u64(txn: &redb::WriteTransaction, key: &str) -> Result<u64> {
+        let meta = txn.open_table(META)?;
+        let value = meta.get(key)?.map(|v| v.value().to_vec());
+        Ok(value
+            .and_then(|v| v.try_into().ok())
+            .map(u64::from_be_bytes)
+            .unwrap_or(0))
+    }
+
+    /// Fills explorer tables for one batch of blocks indexed before they
+    /// existed. Returns true when it did any work.
+    fn backfill(&mut self, daemon: &Daemon, exit_flag: &ExitFlag) -> Result<bool> {
+        let txn = self.db.begin_write()?;
+        let next = Self::meta_u64(&txn, META_BACKFILL_NEXT)?;
+        let end = std::cmp::min(
+            Self::meta_u64(&txn, META_BACKFILL_END)?,
+            self.headers.len() as u64,
+        );
+        if next >= end {
+            return Ok(false);
+        }
+        exit_flag.poll()?;
+        let stop = std::cmp::min(end, next + BATCH as u64);
+        for height in next..stop {
+            let hash = self.headers[height as usize].hash;
+            let block = daemon.block(hash)?;
+            let mut undo = Vec::new();
+            self.index_extras(&txn, height, &block, &mut undo)?;
+            let mut undo_table = txn.open_table(UNDO)?;
+            let mut all = undo_table
+                .get(height)?
+                .map(|v| v.value().to_vec())
+                .unwrap_or_default();
+            all.extend_from_slice(&undo);
+            undo_table.insert(height, all.as_slice())?;
+        }
+        txn.open_table(META)?
+            .insert(META_BACKFILL_NEXT, stop.to_be_bytes().as_slice())?;
+        txn.commit()?;
+        if stop >= end {
+            info!("explorer tables filled for blocks 0..{}", end);
+        } else if stop % 1000 < BATCH as u64 {
+            info!("explorer tables filled up to block {} of {}", stop, end);
+        }
+        Ok(true)
+    }
+
+    /// Explorer rows for one block: its stats, its non-coinbase transactions
+    /// and the address text of every output. Prevouts come from `txout`,
+    /// which already holds this block's outputs.
+    fn index_extras(
+        &self,
+        txn: &redb::WriteTransaction,
+        height: u64,
+        block: &Block,
+        undo: &mut Vec<u8>,
+    ) -> Result<()> {
+        let h32 = u32::try_from(height).context("height above u32")?;
+        let txout = txn.open_table(TXOUT)?;
+        let mut txs = txn.open_table(TXS)?;
+        let mut addresses = txn.open_table(ADDRESSES)?;
+        let mut stats = BlockStats {
+            size: block.encode().len() as u32,
+            txs: block.txs.len() as u32,
+            ..BlockStats::default()
+        };
+        for (pos, tx) in block.txs.iter().enumerate() {
+            let pos = pos as u32;
+            let out_total: u64 = tx.outputs.iter().map(|o| o.value).sum();
+            stats.outputs += tx.outputs.len() as u32;
+            for out in &tx.outputs {
+                if let Some(address) = crate::types::script_address(self.hrp, &out.script) {
+                    let sh = crate::types::address_scripthash(&address);
+                    addresses.insert(sh.0.as_slice(), address.as_bytes())?;
+                }
+            }
+            if is_coinbase(tx) {
+                stats.reward += out_total;
+                if stats.miner.is_none() {
+                    stats.miner = tx
+                        .outputs
+                        .iter()
+                        .find_map(|o| output_scripthash(self.hrp, &o.script));
+                }
+                continue;
+            }
+            stats.inputs += tx.inputs.len() as u32;
+            stats.volume += out_total;
+            let mut in_total = 0u64;
+            for input in &tx.inputs {
+                let key = outpoint_key(&input.prev.txid.into(), input.prev.vout);
+                if let Some(prev) = txout.get(key.as_slice())? {
+                    in_total +=
+                        u64::from_be_bytes(prev.value()[32..40].try_into().expect("8 bytes"));
+                }
+            }
+            stats.fees += in_total.saturating_sub(out_total);
+            let mut key = [0u8; 8];
+            key[..4].copy_from_slice(&h32.to_be_bytes());
+            key[4..].copy_from_slice(&pos.to_be_bytes());
+            txs.insert(key.as_slice(), tx.txid().0.as_slice())?;
+            push_undo(undo, T_TXS, &key);
+        }
+        txn.open_table(BLOCKSTATS)?
+            .insert(height, stats.encode().as_slice())?;
+        Ok(())
     }
 
     fn index_block(
@@ -293,6 +501,9 @@ impl Index {
             }
         }
 
+        // index_extras opens these tables itself; redb allows one handle each.
+        drop((funding, spending, txout, spent));
+        self.index_extras(txn, height, block, &mut undo)?;
         let mut headers = txn.open_table(HEADERS)?;
         let mut row = Vec::with_capacity(32 + header.len());
         row.extend_from_slice(&hash.0);
@@ -319,6 +530,7 @@ impl Index {
             let mut spending = txn.open_table(SPENDING)?;
             let mut txout = txn.open_table(TXOUT)?;
             let mut spent = txn.open_table(SPENT)?;
+            let mut txs = txn.open_table(TXS)?;
             let mut rest = undo.as_slice();
             while !rest.is_empty() {
                 ensure!(
@@ -339,11 +551,13 @@ impl Index {
                     T_SPENDING => drop(spending.remove(key)?),
                     T_TXOUT => drop(txout.remove(key)?),
                     T_SPENT => drop(spent.remove(key)?),
+                    T_TXS => drop(txs.remove(key)?),
                     other => bail!("undo data for block {} has table {}", height, other),
                 }
                 rest = &rest[3 + len..];
             }
             txn.open_table(HEADERS)?.remove(height)?;
+            txn.open_table(BLOCKSTATS)?.remove(height)?;
         }
         txn.commit()?;
         let old = self.headers.pop().expect("tip");
@@ -416,6 +630,87 @@ impl Index {
                 value: u64::from_be_bytes(v[32..40].try_into().expect("8 bytes")),
             }
         }))
+    }
+
+    /// Explorer stats for blocks `from..=to` that have them, in height order.
+    pub fn block_stats(&self, from: u64, to: u64) -> Result<Vec<(u64, BlockStats)>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(BLOCKSTATS)?;
+        let mut rows = Vec::new();
+        for row in table.range(from..=to)? {
+            let (height, value) = row?;
+            if let Some(stats) = BlockStats::decode(value.value()) {
+                rows.push((height.value(), stats));
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Whether the explorer backfill has finished (all blocks have stats).
+    pub fn explorer_ready(&self) -> Result<bool> {
+        let txn = self.db.begin_read()?;
+        let meta = txn.open_table(META)?;
+        let get = |key: &str| -> Result<u64> {
+            Ok(meta
+                .get(key)?
+                .and_then(|v| v.value().try_into().ok())
+                .map(u64::from_be_bytes)
+                .unwrap_or(0))
+        };
+        Ok(get(META_BACKFILL_NEXT)? >= get(META_BACKFILL_END)?)
+    }
+
+    /// Confirmed non-coinbase transactions, newest first.
+    pub fn recent_txs(&self, offset: usize, limit: usize) -> Result<Vec<TxRef>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(TXS)?;
+        let mut rows = Vec::new();
+        for row in table.iter()?.rev().skip(offset).take(limit) {
+            let (key, value) = row?;
+            let key = key.value();
+            rows.push(TxRef {
+                height: be32(&key[..4]),
+                pos: be32(&key[4..8]),
+                txid: Hash32::from_slice(value.value()).expect("32 bytes"),
+            });
+        }
+        Ok(rows)
+    }
+
+    /// Number of confirmed non-coinbase transactions.
+    pub fn tx_total(&self) -> Result<u64> {
+        let txn = self.db.begin_read()?;
+        Ok(txn.open_table(TXS)?.len()?)
+    }
+
+    pub fn address_of(&self, sh: &ScriptHash) -> Result<Option<String>> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(ADDRESSES)?;
+        Ok(table
+            .get(sh.0.as_slice())?
+            .map(|v| String::from_utf8_lossy(v.value()).into_owned()))
+    }
+
+    /// Confirmed unspent value per script hash: (balance, unspent outputs).
+    /// Outputs without an address (treasury, honeypot, notes) are left out.
+    pub fn balances(&self) -> Result<std::collections::HashMap<ScriptHash, (u64, u32)>> {
+        let txn = self.db.begin_read()?;
+        let txout = txn.open_table(TXOUT)?;
+        let spent = txn.open_table(SPENT)?;
+        let mut sums = std::collections::HashMap::new();
+        for row in txout.iter()? {
+            let (key, value) = row?;
+            let value = value.value();
+            let sh = Hash32::from_slice(&value[..32]).expect("32 bytes");
+            if sh == Hash32::default() || spent.get(key.value())?.is_some() {
+                continue;
+            }
+            let amount = u64::from_be_bytes(value[32..40].try_into().expect("8 bytes"));
+            let entry = sums.entry(sh).or_insert((0u64, 0u32));
+            entry.0 += amount;
+            entry.1 += 1;
+        }
+        Ok(sums)
     }
 
     pub fn height_of(&self, hash: &BlockHash) -> Option<u64> {
