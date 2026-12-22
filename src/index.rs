@@ -33,8 +33,9 @@ const T_SPENDING: u8 = 2;
 const T_TXOUT: u8 = 3;
 const T_SPENT: u8 = 4;
 
-/// Blocks written per database commit during a catch-up.
-const BATCH: usize = 200;
+/// Blocks indexed per sync call (and per database commit). Each call returns
+/// after one batch, so the server answers requests during a long catch-up.
+const BATCH: usize = 50;
 
 pub struct HeaderEntry {
     pub hash: BlockHash,
@@ -155,7 +156,8 @@ impl Index {
         self.generation
     }
 
-    /// Catches up with the node. Returns true when nothing was left to do.
+    /// Indexes up to one batch of new blocks, after rolling back any the node
+    /// dropped. Returns true when nothing was left to do.
     pub fn sync(&mut self, daemon: &Daemon, exit_flag: &ExitFlag) -> Result<bool> {
         let info = daemon.chain_info()?;
         let mut changed = false;
@@ -171,8 +173,8 @@ impl Index {
             changed = true;
         }
 
-        let mut next = self.headers.len() as u64;
-        while next <= info.blocks {
+        let next = self.headers.len() as u64;
+        if next <= info.blocks {
             exit_flag.poll()?;
             let end = std::cmp::min(info.blocks, next + BATCH as u64 - 1);
             let txn = self.db.begin_write()?;
@@ -208,9 +210,8 @@ impl Index {
                 );
             }
             if reorged {
-                break;
+                info!("the node changed branches while indexing; checking for a rollback");
             }
-            next = self.headers.len() as u64;
         }
         if changed {
             self.generation += 1;
