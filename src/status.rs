@@ -1,5 +1,7 @@
 //! Per-scripthash state: history, unspent outputs, balance and status hash.
 
+use std::collections::HashSet;
+
 use anyhow::Result;
 
 use crate::{
@@ -118,7 +120,14 @@ impl ScriptHashStatus {
         }
 
         let mut unconfirmed = 0i64;
-        let mut pending = mempool.filter_by_scripthash(&sh);
+        // Right after a block, the mempool copy can still hold transactions the
+        // index has just confirmed; count those once, as confirmed.
+        let confirmed_txids: HashSet<Txid> = history.iter().map(|h| h.tx_hash).collect();
+        let mut pending: Vec<_> = mempool
+            .filter_by_scripthash(&sh)
+            .into_iter()
+            .filter(|e| !confirmed_txids.contains(&e.txid))
+            .collect();
         pending.sort_by_key(|e| (!e.has_unconfirmed_inputs, e.txid));
         for entry in pending {
             for (vout, out_sh, value) in &entry.funding {
