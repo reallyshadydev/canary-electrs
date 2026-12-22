@@ -554,6 +554,12 @@ impl Rpc {
                 Params::TransactionGetMerkle(args) => self.transaction_get_merkle(args),
                 Params::TransactionFromPosition(args) => self.transaction_from_pos(args),
                 Params::Version(args) => self.version(args),
+                Params::Canary(method, params) => crate::explorer::Explorer {
+                    tracker: &self.tracker,
+                    daemon: &self.daemon,
+                    hrp: self.hrp,
+                }
+                .handle(method, params),
             };
             call.response(result)
         })
@@ -593,6 +599,8 @@ enum Params {
     TransactionGetMerkle((Txid, usize)),
     TransactionFromPosition(TxFromPosArgs),
     Version((String, VersionRequest)),
+    /// Read-only explorer methods, see explorer.rs.
+    Canary(String, Value),
 }
 
 impl Params {
@@ -626,6 +634,7 @@ impl Params {
             "server.peers.subscribe" => Params::PeersSubscribe,
             "server.ping" => Params::Ping,
             "server.version" => Params::Version(convert(params)?),
+            m if m.starts_with("canary.") => Params::Canary(m.to_string(), params),
             _ => {
                 warn!("unknown method {}", method);
                 return Err(StandardError::MethodNotFound);

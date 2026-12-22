@@ -70,6 +70,19 @@ Example:
 echo '{"id":1,"method":"blockchain.address.get_balance","params":["canary1..."]}' | nc 127.0.0.1 50021
 ```
 
+## Block explorer
+
+`explorer/` is a small web explorer on top of canary-electrs: blocks, transactions (inputs with addresses, what spent each output), address pages with balance and history, mempool, and a search box.
+
+- canary-electrs answers read-only `canary.*` methods for it: `canary.tip`, `canary.blocks [start, count]`, `canary.block <height|hash>`, `canary.tx <txid>`, `canary.address <address> [offset, limit]`, `canary.mempool`, `canary.search <text>`.
+- `explorer/canary_explorer.py` (Python 3.8+, standard library only) serves the pages and a JSON API under `/api/`. It talks only to electrs, never to a node, and holds no credentials. It rate-limits each client IP, caches for a few seconds, and sends a strict Content-Security-Policy.
+
+```sh
+python3 explorer/canary_explorer.py --listen 127.0.0.1:8095 --electrum 127.0.0.1:50021
+```
+
+Behind nginx, pass `--trust-proxy` and set `X-Real-IP` so rate limits apply per visitor.
+
 ## Tests
 
 ```sh

@@ -313,6 +313,79 @@ fn devnet_end_to_end() {
     );
     assert_eq!(by_pos, txid.as_str());
 
+    // Explorer methods.
+    let tip = el.call("canary.tip", json!([]));
+    assert_eq!(tip["height"].as_u64(), Some(a.height()));
+    assert_eq!(tip["hash"], node_rpc(&a, "getbestblockhash", json!([])));
+    let blocks = el.call("canary.blocks", json!([null, 3]));
+    let rows = blocks["blocks"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["height"].as_u64(), Some(a.height()));
+    assert!(rows[0]["reward"].as_u64().unwrap() > 0);
+    let view = el.call("canary.block", json!([height]));
+    assert_eq!(view["hash"], node_rpc(&a, "getblockhash", json!([height])));
+    assert!(view["txs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["txid"] == txid.as_str()));
+    let by_hash = el.call("canary.block", json!([view["hash"]]));
+    assert_eq!(by_hash["height"].as_u64(), Some(height));
+    let tx = el.call("canary.tx", json!([txid]));
+    assert_eq!(tx["height"].as_u64(), Some(height));
+    assert_eq!(tx["coinbase"], false);
+    assert!(tx["fee"].as_u64().unwrap() > 0);
+    assert_eq!(
+        tx["total_in"].as_u64().unwrap(),
+        tx["total_out"].as_u64().unwrap() + tx["fee"].as_u64().unwrap()
+    );
+    assert!(tx["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|i| i["address"] == miner.as_str()));
+    let to_bob = tx["outputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["address"] == bob.as_str())
+        .expect("output to bob");
+    assert_eq!(to_bob["value"], 150_000_000u64);
+    assert!(to_bob["spent"].is_null());
+    // The miner's input outputs are now spent by this transaction.
+    let first_input = &tx["inputs"][0];
+    let funding = el.call("canary.tx", json!([first_input["txid"]]));
+    let spent = &funding["outputs"][first_input["vout"].as_u64().unwrap() as usize]["spent"];
+    assert_eq!(spent["txid"], txid.as_str());
+    let page = el.call("canary.address", json!([bob, 0, 10]));
+    assert_eq!(page["balance"], 150_000_000u64);
+    assert_eq!(page["received"], 150_000_000u64);
+    assert_eq!(page["tx_count"], 1);
+    assert_eq!(page["utxo_count"], 1);
+    assert_eq!(page["txs"][0]["txid"], txid.as_str());
+    assert_eq!(page["txs"][0]["delta"], 150_000_000i64);
+    let miner_page = el.call("canary.address", json!([miner, 0, 50]));
+    let spend_row = miner_page["txs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["txid"] == txid.as_str())
+        .expect("payment in miner history");
+    assert!(spend_row["delta"].as_i64().unwrap() < 0);
+    for (query, kind) in [
+        (json!(height.to_string()), "block"),
+        (view["hash"].clone(), "block"),
+        (json!(txid), "tx"),
+        (json!(bob.to_uppercase()), "address"),
+    ] {
+        let hit = el.call("canary.search", json!([query]));
+        assert_eq!(hit["type"], kind, "{query}");
+    }
+    assert!(el.raw("canary.search", json!(["nonsense"]))["error"].is_object());
+    assert!(el.raw("canary.block", json!([999_999]))["error"].is_object());
+    let mem = el.call("canary.mempool", json!([]));
+    assert!(mem["count"].is_u64());
+
     // A broadcast through electrs reaches the node.
     let bad = el.raw("blockchain.transaction.broadcast", json!(["00ff"]));
     assert!(bad["error"].is_object(), "{bad}");

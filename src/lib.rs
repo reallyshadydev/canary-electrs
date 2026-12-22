@@ -10,6 +10,7 @@ extern crate serde_derive;
 mod config;
 mod daemon;
 mod electrum;
+mod explorer;
 mod index;
 mod mempool;
 mod merkle;

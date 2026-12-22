@@ -77,6 +77,26 @@ impl Mempool {
         &self.histogram
     }
 
+    pub fn txids(&self) -> Vec<Txid> {
+        self.entries.keys().copied().collect()
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.values()
+    }
+
+    /// An output of a mempool transaction: (script hash, value).
+    pub fn output(&self, txid: &Txid, vout: u32) -> Option<(Option<ScriptHash>, u64)> {
+        let entry = self.entries.get(txid)?;
+        let out = entry.tx.outputs.get(vout as usize)?;
+        let sh = entry
+            .funding
+            .iter()
+            .find(|(n, _, _)| *n == vout)
+            .map(|(_, sh, _)| *sh);
+        Some((sh, out.value))
+    }
+
     pub fn spender(&self, txid: &Txid, vout: u32) -> Option<Txid> {
         self.spent.get(&outpoint_key(txid, vout)).copied()
     }

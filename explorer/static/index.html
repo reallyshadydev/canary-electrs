@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Canary Explorer</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#/"><img src="favicon.svg" alt="" width="26" height="26"><span>Canary Explorer</span></a>
+  <form id="search" class="search" role="search" autocomplete="off">
+    <input id="q" type="search" placeholder="Height, block hash, transaction id or address" aria-label="Search" maxlength="130">
+    <button type="submit">Search</button>
+  </form>
+</header>
+<main id="main" aria-live="polite"><p class="muted">Loading…</p></main>
+<footer class="foot">Canary mainnet · served by <a href="https://github.com/reallyshadydev/canary-electrs">canary-electrs</a> · amounts in CANARY</footer>
+<script src="app.js"></script>
+</body>
+</html>

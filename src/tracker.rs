@@ -30,6 +30,14 @@ impl Tracker {
         })
     }
 
+    pub(crate) fn index(&self) -> &Index {
+        &self.index
+    }
+
+    pub(crate) fn mempool(&self) -> &Mempool {
+        &self.mempool
+    }
+
     pub(crate) fn headers(&self) -> &[HeaderEntry] {
         self.index.headers()
     }
