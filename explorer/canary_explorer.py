@@ -63,6 +63,15 @@ class Electrum:
             sock = socket.create_connection(self.addr, timeout=60)
             return [sock, sock.makefile("r", encoding="utf-8"), 0]
 
+    def _flush(self):
+        while True:
+            try:
+                self.pool.get_nowait()[0].close()
+            except queue.Empty:
+                return
+            except OSError:
+                pass
+
     def _give(self, conn):
         try:
             self.pool.put_nowait(conn)
@@ -87,6 +96,9 @@ class Electrum:
                 conn[0].close()
                 if attempt:
                     raise
+                # electrs probably restarted: every pooled connection is dead,
+                # so drop them all and retry on a fresh one
+                self._flush()
                 continue
             self._give(conn)
             if reply.get("error"):
