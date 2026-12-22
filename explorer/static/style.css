@@ -188,3 +188,10 @@ details.table-view .scroll { max-height: 320px; overflow: auto; margin-top: 8px;
 .hbar-row .pct { text-align: right; font-variant-numeric: tabular-nums; font-size: 13px; }
 @media (max-width: 640px) { .hbar-row { grid-template-columns: 110px 1fr 54px; } }
 code.ep { font-family: var(--mono); font-size: 13px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; }
+@media (max-width: 640px) {
+  main { padding: 16px 12px 32px; }
+  .tiles { grid-template-columns: 1fr 1fr; gap: 8px; }
+  .tile { padding: 11px 12px; }
+  .tile .v, .tiles.hero .v { font-size: 19px; }
+  .tile .s { font-size: 12px; }
+}
