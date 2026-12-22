@@ -1,72 +1,83 @@
-![Logo](logo/logo.svg)
+# canary-electrs
 
-# Electrum Server in Rust
+An Electrum server for [Canary](https://github.com/CrimsonLuckyLabs/Canary-Coin), forked from [romanz/electrs](https://github.com/romanz/electrs).
 
-[![CI](https://github.com/romanz/electrs/actions/workflows/rust.yml/badge.svg)](https://github.com/romanz/electrs/actions)
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat-square)](https://github.com/romanz/electrs/compare)
-[![crates.io](https://img.shields.io/crates/v/electrs.svg)](https://crates.io/crates/electrs)
-[![gitter.im](https://badges.gitter.im/romanz/electrs.svg)](https://gitter.im/romanz/electrs)
+It reads blocks from a local Canary node over JSON-RPC, indexes every address, and answers Electrum-protocol queries: balances, history, unspent outputs, headers, merkle proofs, mempool and broadcasts. The index is a single [redb](https://github.com/cberner/redb) file and follows reorgs block by block.
 
-An efficient re-implementation of Electrum Server, inspired by [ElectrumX](https://github.com/kyuupichan/electrumx), [Electrum Personal Server](https://github.com/chris-belcher/electrum-personal-server) and [bitcoincore-indexd](https://github.com/jonasschnelli/bitcoincore-indexd).
+## What changed from electrs
 
-The motivation behind this project is to enable a user to self host an Electrum server,
-with required hardware resources not much beyond those of a [full node](https://en.bitcoin.it/wiki/Full_node#Why_should_you_use_a_full_node_wallet).
-The server indexes the entire Bitcoin blockchain, and the resulting index enables fast queries for any given user wallet,
-allowing the user to keep real-time track of balances and transaction history using the [Electrum wallet](https://electrum.org/).
-Since it runs on the user's own machine, there is no need for the wallet to communicate with external Electrum servers,
-thus preserving the privacy of the user's addresses and balances.
+electrs is built for Bitcoin, and Canary differs in every layer below the Electrum protocol. Kept: the Electrum server, request handling, subscriptions, metrics and signals. Replaced:
 
-[BTC Prague 2024 dev/hack/day](https://btcprague.com/dev-hack-day/) slides are here: https://bit.ly/electrs
+| Part | electrs | canary-electrs |
+|---|---|---|
+| Block source | bitcoind REST/p2p | Canary node `getblock <hash> 0` |
+| Transactions | Bitcoin encoding | `canary-consensus` `Block`/`Tx` |
+| Script hash | SHA-256 of scriptPubKey | SHA-256 of the lowercase address text |
+| Hash display | byte-reversed | plain hex, as the Canary node shows it |
+| Merkle tree | double SHA-256, odd levels copy the last hash | SHA3 `canary-merkle-v1`, odd levels padded with the zero hash |
+| Headers | 80 bytes | variable length (they carry the proof vector) |
+| Database | RocksDB | redb, with per-block undo data for reorgs |
 
+The node needs the raw `getblock` RPC from [Canary-Coin PR #29](https://github.com/CrimsonLuckyLabs/Canary-Coin/pull/29). Without it, canary-electrs stops with a message that says so.
 
-## Usage
+## Build
 
-**Please prefer to use OUR usage guide!**
+```sh
+cargo build --release
+```
 
-External guides can be out-of-date and have various problems.
-At least double-check that the guide you're using is actively maintained.
-If you can't use our guide, please ask about what you don't understand or consider using automated deployments.
+Rust 1.85 or newer and a C compiler (Canary's Falcon code is C). The binary is `target/release/canary-electrs`.
 
-Note that this implementation of Electrum server is optimized for **personal/small-scale (family/friends) usage**.
-It's a bad idea to run it publicly as it'd expose you to DoS and maybe also other attacks.
-If you want to run a public server you may be interested in the [Blockstream fork of electrs](https://github.com/Blockstream/electrs)
-which is better optimized for public usage at the cost of consuming *significantly* more resources.
+## Run
 
- * [Installation from source](doc/install.md)
- * [Pre-built binaries](doc/binaries.md) (No official binaries available but a beta repository is available for installation)
- * [Configuration](doc/config.md)
- * [Usage](doc/usage.md)
- * [Monitoring](doc/monitoring.md)
- * [Upgrading](doc/upgrading.md) - **contains information about important changes from older versions**
+```sh
+canary-electrs --network mainnet --daemon-dir ~/.canary --db-dir ~/.canary-electrs/db
+```
 
-## Features
+| Option | Default |
+|---|---|
+| `--network` | `mainnet` (also `testnet`, `devnet`) |
+| `--daemon-dir` | `~/.canary`, where the node writes `rpc.cookie` |
+| `--cookie-file` | `<daemon-dir>/rpc.cookie` |
+| `--daemon-rpc-addr` | `127.0.0.1:18621` mainnet, `:18521` testnet, `:18421` devnet |
+| `--electrum-rpc-addr` | `127.0.0.1:50021` mainnet, `:50121` testnet, `:50221` devnet |
+| `--monitoring-addr` | `127.0.0.1:4234` (Prometheus) |
+| `--db-dir` | `./db` (a folder per network is made inside) |
 
- * Supports Electrum protocol [v1.4](https://electrum-protocol.readthedocs.io/)
- * Maintains an index over transaction inputs and outputs, allowing fast balance queries
- * Fast synchronization of the Bitcoin blockchain (~6.5 hours for ~504GB @ August 2023) using HDD storage.
- * Low index storage overhead (~10%), relying on a local full node for transaction retrieval
- * Efficient mempool tracker (allowing better fee [estimation](https://github.com/spesmilo/electrum/blob/59c1d03f018026ac301c4e74facfc64da8ae4708/RELEASE-NOTES#L34-L46))
- * Low CPU & memory usage (after initial indexing)
- * [`txindex`](https://github.com/bitcoinbook/bitcoinbook/blob/develop/ch03_bitcoin-core.adoc#txindex) is not required for the Bitcoin node
- * Uses a single [RocksDB](https://github.com/spacejam/rust-rocksdb) database, for better consistency and crash recovery
+Options can also go in `~/.canary-electrs/config.toml` or `/etc/canary-electrs/config.toml`, or in `ELECTRS_*` environment variables. `--help` lists them all.
 
-## Altcoins
+The Electrum port binds to localhost by default. It speaks plain TCP: put TLS in front of it (for example stunnel or nginx `stream`) before exposing it.
 
-Altcoins are **not supported**!
-Forks of Bitcoin codebase that relax the consensus rules (hard forks) are also **not supported**.
+## Protocol
 
-You may be able to find a fork of electrs that does support them, look around or make your own, just don't file issues/PRs here.
+Electrum protocol 1.4 methods, with these Canary rules:
 
-## Index database
+- **Script hash**: `sha256(address.lower())`, as hex. In Python: `hashlib.sha256(addr.lower().encode()).hexdigest()`. Outputs without an address (notes, null outputs) are not indexed by script hash.
+- **Amounts** are in feathers (1 CANARY = 100,000,000 feathers). `blockchain.relayfee` and `blockchain.estimatefee` are CANARY per kB. Canary has no fee estimator, so `estimatefee` returns the node's relay fee.
+- **Headers** are hex of the encoded Canary header, proof vector included. `blockchain.block.headers` returns a `headers` list as well as `hex` (the same headers back to back), since lengths vary.
+- **Merkle proofs**: each parent is `SHA3("canary-merkle-v1", left || right)`; a level with an odd count is padded with 32 zero bytes. `blockchain.transaction.get_merkle` returns the sibling hashes from the leaf up, and `pos`.
+- `blockchain.transaction.get` with `verbose` returns `hex`, `blockhash`, `height` and `confirmations`.
+- `blockchain.transaction.broadcast_package` is not supported (the node has no package relay).
 
-The database schema is described [here](doc/schema.md).
+Extra methods that take an address instead of a script hash:
 
-## Contributing
+- `blockchain.address.get_balance`, `get_history`, `listunspent`, `subscribe`
+- `blockchain.address.get_scripthash`: the script hash of an address
 
-All contributions to this project are welcome. Please refer to the [Contributing Guidelines](CONTRIBUTING.md) for more details.
+Example:
 
-## Logo
+```sh
+echo '{"id":1,"method":"blockchain.address.get_balance","params":["canary1..."]}' | nc 127.0.0.1 50021
+```
 
-[Our logo](logo/) is generously provided by [Dominik Průša](https://github.com/DominoPrusa) under the MIT license.
-Based on the [Electrum logo](https://github.com/spesmilo/electrum/blob/master/LICENCE)
-and the [Rust language logo](https://rustfoundation.org/policy/rust-trademark-policy).
+## Tests
+
+```sh
+cargo test
+```
+
+`tests/devnet.rs` starts real Canary devnet nodes and checks the whole path: indexing, mempool, confirmation, merkle proofs against the header, subscriptions, and a six-block reorg.
+
+## License
+
+MIT, as electrs. See [LICENSE](LICENSE).

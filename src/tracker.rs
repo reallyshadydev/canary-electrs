@@ -1,28 +1,27 @@
-use crate::bitcoin::{BlockHash, Txid};
-use crate::bitcoin_slices::{bsl, EmptyVisitor, Visit};
 use anyhow::{Context, Result};
-use bindex::IndexedChain;
 
 use crate::{
     config::Config,
     daemon::Daemon,
+    index::{HeaderEntry, Index},
     mempool::{FeeHistogram, Mempool},
     metrics::Metrics,
-    signals::ExitFlag,
+    signals::{ExitError, ExitFlag},
     status::{Balance, ScriptHashStatus, UnspentEntry},
+    types::BlockHash,
 };
 
 /// Electrum protocol subscriptions' tracker
 pub struct Tracker {
-    index: IndexedChain,
+    index: Index,
     mempool: Mempool,
     ignore_mempool: bool,
 }
 
 impl Tracker {
-    pub fn new(config: &Config, metrics: Metrics) -> Result<Self> {
-        let url = format!("http://{}", config.daemon_rpc_addr);
-        let index = IndexedChain::open(&config.db_dir, config.network, Some(url))
+    pub fn new(config: &Config, metrics: Metrics, daemon: &Daemon) -> Result<Self> {
+        let info = daemon.chain_info()?;
+        let index = Index::open(&config.db_dir, config.network.hrp(), info.genesis)
             .context("failed to open index")?;
         Ok(Self {
             index,
@@ -31,8 +30,17 @@ impl Tracker {
         })
     }
 
-    pub(crate) fn headers(&self) -> &bindex::Headers {
+    pub(crate) fn headers(&self) -> &[HeaderEntry] {
         self.index.headers()
+    }
+
+    pub(crate) fn tip(&self) -> Option<(u64, &HeaderEntry)> {
+        let height = self.index.tip_height()?;
+        Some((height, &self.index.headers()[height as usize]))
+    }
+
+    pub(crate) fn height_of(&self, hash: &BlockHash) -> Option<u64> {
+        self.index.height_of(hash)
     }
 
     pub(crate) fn fees_histogram(&self) -> &FeeHistogram {
@@ -45,17 +53,21 @@ impl Tracker {
 
     pub(crate) fn sync(&mut self, daemon: &Daemon, exit_flag: &ExitFlag) -> Result<bool> {
         exit_flag.poll()?;
-        let stats = self.index.sync(1000)?;
-        let done = stats.indexed_blocks == 0;
+        let done = match self.index.sync(daemon, exit_flag) {
+            Ok(done) => done,
+            Err(e) if is_exit(&e) => return Err(e),
+            Err(e) => {
+                // The node restarting or busy is not fatal: serve what is indexed and retry.
+                warn!("index sync failed, retrying: {:#}", e);
+                return Ok(true);
+            }
+        };
         if done && !self.ignore_mempool {
-            self.mempool.sync(daemon, exit_flag);
-            // TODO: double check tip - and retry on diff
+            if let Err(e) = self.mempool.sync(daemon, &self.index) {
+                warn!("mempool sync failed: {:#}", e);
+            }
         }
         Ok(done)
-    }
-
-    pub(crate) fn status(&self) -> Result<()> {
-        Ok(())
     }
 
     pub(crate) fn update_scripthash_status(&self, status: &mut ScriptHashStatus) -> Result<bool> {
@@ -67,23 +79,9 @@ impl Tracker {
     pub(crate) fn get_balance(&self, status: &ScriptHashStatus) -> Balance {
         status.get_balance()
     }
-
-    pub(crate) fn lookup_transaction(&self, txid: Txid) -> Result<Option<(BlockHash, Box<[u8]>)>> {
-        // Note: there are two blocks with coinbase transactions having same txid (see BIP-30)
-        for loc in self.index.locations_by_txid(&txid)? {
-            let tx_bytes = self.index.get_tx_bytes(&loc)?;
-            if txid == compute_txid(&tx_bytes)? {
-                return Ok(Some((loc.block_hash(), tx_bytes.into_boxed_slice())));
-            }
-        }
-        Ok(None)
-    }
 }
 
-fn compute_txid(tx_bytes: &[u8]) -> Result<Txid> {
-    let mut visit = EmptyVisitor {};
-    let res = bsl::Transaction::visit(tx_bytes, &mut visit)
-        .map_err(|err| anyhow!("invalid transaction: {:?}", err))?;
-    ensure!(res.remaining().is_empty(), "non-empty remaining bytes");
-    Ok(Txid::from_raw_hash(res.parsed().txid()))
+fn is_exit(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<ExitError>().is_some())
 }

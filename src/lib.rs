@@ -10,6 +10,7 @@ extern crate serde_derive;
 mod config;
 mod daemon;
 mod electrum;
+mod index;
 mod mempool;
 mod merkle;
 mod metrics;
@@ -21,6 +22,3 @@ mod tracker;
 mod types;
 
 pub use server::run;
-
-use bindex::bitcoin;
-use bindex::bitcoin_slices;

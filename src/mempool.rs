@@ -1,426 +1,216 @@
-use anyhow::{Context, Result};
+//! The node's mempool, resolved against the index.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::convert::TryFrom;
-use std::iter::FromIterator;
-use std::ops::Bound;
 
-use crate::bitcoin::hashes::Hash;
-use crate::bitcoin::{Amount, OutPoint, Transaction, Txid};
-use bindex::ScriptHash;
+use anyhow::Result;
+use canary_consensus::Tx;
 use serde::ser::{Serialize, SerializeSeq, Serializer};
 
 use crate::{
     daemon::Daemon,
+    index::{outpoint_key, Index},
     metrics::{Gauge, Metrics},
-    signals::ExitFlag,
+    types::{output_scripthash, ScriptHash, Txid},
 };
 
 pub(crate) struct Entry {
     pub txid: Txid,
-    pub tx: Transaction,
-    pub fee: Amount,
-    pub vsize: u64,
+    pub tx: Tx,
+    pub size: usize,
+    /// None when an input could not be resolved.
+    pub fee: Option<u64>,
+    /// Spends an output of another mempool transaction.
     pub has_unconfirmed_inputs: bool,
+    /// Outputs paying a script hash: (vout, scripthash, value).
+    pub funding: Vec<(u32, ScriptHash, u64)>,
+    /// Inputs spending from a script hash: (prev txid, prev vout, scripthash, value).
+    pub spending: Vec<(Txid, u32, ScriptHash, u64)>,
 }
 
-/// Mempool current state
-pub(crate) struct Mempool {
-    entries: HashMap<Txid, Entry>,
-    by_funding: BTreeSet<(ScriptHash, Txid)>,
-    by_spending: BTreeSet<(OutPoint, Txid)>,
-    fees: FeeHistogram,
-    // stats
-    vsize: Gauge,
-    count: Gauge,
+#[derive(Default)]
+pub(crate) struct FeeHistogram {
+    /// (feathers per byte, total bytes at that rate or above, down to the next bin)
+    bins: Vec<(u64, u64)>,
 }
 
-/// An update to [`Mempool`]'s internal state. This can be fetched
-/// asynchronously using [`MempoolSyncUpdate::poll`], and applied
-/// using [`Mempool::apply_sync_update`].
-pub(crate) struct MempoolSyncUpdate {
-    new_entries: Vec<Entry>,
-    removed_entries: HashSet<Txid>,
-}
-
-impl MempoolSyncUpdate {
-    /// Poll the bitcoin node and compute a [`MempoolSyncUpdate`] based on the given set of
-    /// `old_txids` which are already cached.
-    pub fn poll(
-        daemon: &Daemon,
-        old_txids: HashSet<Txid>,
-        exit_flag: &ExitFlag,
-    ) -> Result<MempoolSyncUpdate> {
-        let txids = daemon.get_mempool_txids()?;
-        debug!("loading {} mempool transactions", txids.len());
-
-        let new_txids = HashSet::<Txid>::from_iter(txids);
-
-        let to_add = &new_txids - &old_txids;
-        let to_remove = &old_txids - &new_txids;
-
-        let to_add: Vec<Txid> = to_add.into_iter().collect();
-        let mut new_entries = Vec::with_capacity(to_add.len());
-
-        for txids_chunk in to_add.chunks(1000) {
-            exit_flag.poll().context("mempool update interrupted")?;
-            let entries = daemon.get_mempool_entries(txids_chunk)?;
-            ensure!(
-                txids_chunk.len() == entries.len(),
-                "got {} mempools entries, expected {}",
-                entries.len(),
-                txids_chunk.len()
-            );
-            let txs = daemon.get_mempool_transactions(txids_chunk)?;
-            ensure!(
-                txids_chunk.len() == txs.len(),
-                "got {} mempools transactions, expected {}",
-                txs.len(),
-                txids_chunk.len()
-            );
-            let chunk_entries: Vec<Entry> = txids_chunk
-                .iter()
-                .zip(entries.into_iter().zip(txs))
-                .filter_map(|(txid, (entry, tx))| {
-                    let entry = match entry {
-                        Some(entry) => entry,
-                        None => {
-                            debug!("missing mempool entry: {}", txid);
-                            return None;
-                        }
-                    };
-                    let tx = match tx {
-                        Some(tx) => tx,
-                        None => {
-                            debug!("missing mempool tx: {}", txid);
-                            return None;
-                        }
-                    };
-                    Some(Entry {
-                        txid: *txid,
-                        tx,
-                        vsize: entry.vsize,
-                        fee: entry.fees.base,
-                        has_unconfirmed_inputs: !entry.depends.is_empty(),
-                    })
-                })
-                .collect();
-
-            new_entries.extend(chunk_entries);
+impl Serialize for FeeHistogram {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.bins.len()))?;
+        for bin in &self.bins {
+            seq.serialize_element(&[bin.0, bin.1])?;
         }
-
-        let update = MempoolSyncUpdate {
-            new_entries,
-            removed_entries: to_remove,
-        };
-        Ok(update)
+        seq.end()
     }
 }
 
-// Smallest possible txid
-fn txid_min() -> Txid {
-    Txid::all_zeros()
-}
-
-// Largest possible txid
-fn txid_max() -> Txid {
-    Txid::from_byte_array([0xFF; 32])
+pub(crate) struct Mempool {
+    entries: HashMap<Txid, Entry>,
+    by_scripthash: HashMap<ScriptHash, BTreeSet<Txid>>,
+    /// Outpoints spent by a mempool transaction -> the spender.
+    spent: HashMap<[u8; 36], Txid>,
+    histogram: FeeHistogram,
+    /// Bumped whenever the mempool view changes.
+    generation: u64,
+    /// The index generation the view was resolved against.
+    index_generation: u64,
+    count: Gauge,
 }
 
 impl Mempool {
     pub fn new(metrics: &Metrics) -> Self {
         Self {
-            entries: Default::default(),
-            by_funding: Default::default(),
-            by_spending: Default::default(),
-            fees: FeeHistogram::default(),
-            vsize: metrics.gauge(
-                "mempool_txs_vsize",
-                "Total vsize of mempool transactions (in bytes)",
-                "fee_rate",
-            ),
-            count: metrics.gauge(
-                "mempool_txs_count",
-                "Total number of mempool transactions",
-                "fee_rate",
-            ),
+            entries: HashMap::new(),
+            by_scripthash: HashMap::new(),
+            spent: HashMap::new(),
+            histogram: FeeHistogram::default(),
+            generation: 0,
+            index_generation: 0,
+            count: metrics.gauge("mempool", "mempool transactions", "type"),
         }
     }
 
-    pub(crate) fn fees_histogram(&self) -> &FeeHistogram {
-        &self.fees
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
-    pub(crate) fn get(&self, txid: &Txid) -> Option<&Entry> {
-        self.entries.get(txid)
+    pub fn fees_histogram(&self) -> &FeeHistogram {
+        &self.histogram
     }
 
-    pub(crate) fn filter_by_funding(&self, scripthash: &ScriptHash) -> Vec<&Entry> {
-        let range = (
-            Bound::Included((*scripthash, txid_min())),
-            Bound::Included((*scripthash, txid_max())),
-        );
-        self.by_funding
-            .range(range)
-            .map(|(_, txid)| self.get(txid).expect("missing funding mempool tx"))
-            .collect()
+    pub fn spender(&self, txid: &Txid, vout: u32) -> Option<Txid> {
+        self.spent.get(&outpoint_key(txid, vout)).copied()
     }
 
-    pub(crate) fn filter_by_spending(&self, outpoint: &OutPoint) -> Vec<&Entry> {
-        let range = (
-            Bound::Included((*outpoint, txid_min())),
-            Bound::Included((*outpoint, txid_max())),
-        );
-        self.by_spending
-            .range(range)
-            .map(|(_, txid)| self.get(txid).expect("missing spending mempool tx"))
-            .collect()
+    /// Mempool transactions touching `sh`.
+    pub fn filter_by_scripthash(&self, sh: &ScriptHash) -> Vec<&Entry> {
+        self.by_scripthash
+            .get(sh)
+            .map(|ids| ids.iter().filter_map(|id| self.entries.get(id)).collect())
+            .unwrap_or_default()
     }
 
-    /// Apply a [`MempoolSyncUpdate`] to the mempool state.
-    pub fn apply_sync_update(&mut self, update: MempoolSyncUpdate) {
-        let removed = update.removed_entries.len();
-        let added = update.new_entries.len();
-
-        for txid_to_remove in update.removed_entries {
-            self.remove_entry(txid_to_remove);
+    pub fn sync(&mut self, daemon: &Daemon, index: &Index) -> Result<()> {
+        let ids: HashSet<Txid> = daemon.mempool_txids()?.into_iter().collect();
+        let before: HashSet<Txid> = self.entries.keys().copied().collect();
+        let mut changed = false;
+        // Transactions confirmed meanwhile are resolved against the new index;
+        // re-resolve everything whenever the index moved.
+        let removed: Vec<Txid> = before.difference(&ids).copied().collect();
+        for txid in &removed {
+            self.entries.remove(txid);
+            changed = true;
         }
-
-        for entry in update.new_entries {
-            self.add_entry(entry);
-        }
-
-        self.update_metrics();
-
-        debug!(
-            "{} mempool txs: {} added, {} removed",
-            self.entries.len(),
-            added,
-            removed,
-        );
-    }
-
-    fn update_metrics(&mut self) {
-        for i in 0..FeeHistogram::BINS {
-            let bin_index = FeeHistogram::BINS - i - 1; // from 63 to 0
-            let (lower, upper) = FeeHistogram::bin_range(bin_index);
-            let label = format!("[{:20.0}, {:20.0})", lower, upper);
-            self.vsize.set(&label, self.fees.vsize[bin_index] as f64);
-            self.count.set(&label, self.fees.count[bin_index] as f64);
-        }
-    }
-
-    pub fn sync(&mut self, daemon: &Daemon, exit_flag: &ExitFlag) {
-        let loaded = match daemon.get_mempool_info() {
-            Ok(info) => info.loaded.unwrap_or(true),
-            Err(e) => {
-                warn!("mempool sync failed: {}", e);
-                return;
+        let mut fresh = Vec::new();
+        for txid in ids.difference(&before) {
+            match daemon.raw_transaction(*txid) {
+                Ok(Some(raw)) if raw.blockhash.is_none() => match Tx::decode(&raw.bytes) {
+                    Ok(tx) => fresh.push((*txid, tx, raw.bytes.len())),
+                    Err(e) => warn!("mempool tx {} does not decode: {:?}", txid, e),
+                },
+                Ok(_) => (), // confirmed or gone meanwhile
+                Err(e) => warn!("failed to fetch mempool tx {}: {:#}", txid, e),
             }
-        };
-        if !loaded {
-            warn!("mempool not loaded");
-            return;
         }
+        for (txid, tx, size) in fresh {
+            self.entries.insert(
+                txid,
+                Entry {
+                    txid,
+                    tx,
+                    size,
+                    fee: None,
+                    has_unconfirmed_inputs: false,
+                    funding: Vec::new(),
+                    spending: Vec::new(),
+                },
+            );
+            changed = true;
+        }
+        if changed || index.generation() != self.index_generation {
+            self.resolve(index)?;
+            self.index_generation = index.generation();
+            self.generation += 1;
+        }
+        self.count.set("count", self.entries.len() as f64);
+        Ok(())
+    }
 
-        let old_txids = HashSet::<Txid>::from_iter(self.entries.keys().copied());
+    fn resolve(&mut self, index: &Index) -> Result<()> {
+        let hrp = index.hrp();
+        // Outputs of mempool transactions, for chains of unconfirmed spends.
+        let outputs: HashMap<[u8; 36], (Option<ScriptHash>, u64)> = self
+            .entries
+            .values()
+            .flat_map(|e| {
+                e.tx.outputs.iter().enumerate().map(move |(vout, out)| {
+                    (
+                        outpoint_key(&e.txid, vout as u32),
+                        (output_scripthash(hrp, &out.script), out.value),
+                    )
+                })
+            })
+            .collect();
 
-        let poll_result = MempoolSyncUpdate::poll(daemon, old_txids, exit_flag);
-
-        let sync_update = match poll_result {
-            Ok(sync_update) => sync_update,
-            Err(e) => {
-                warn!("mempool sync failed: {}", e);
-                return;
+        self.by_scripthash.clear();
+        self.spent.clear();
+        let mut rates = Vec::new();
+        for entry in self.entries.values_mut() {
+            entry.funding.clear();
+            entry.spending.clear();
+            entry.has_unconfirmed_inputs = false;
+            let mut input_value = Some(0u64);
+            for input in &entry.tx.inputs {
+                let prev_txid: Txid = input.prev.txid.into();
+                let key = outpoint_key(&prev_txid, input.prev.vout);
+                self.spent.insert(key, entry.txid);
+                let prev = match outputs.get(&key) {
+                    Some(found) => {
+                        entry.has_unconfirmed_inputs = true;
+                        Some(*found)
+                    }
+                    None => index
+                        .prevout(&prev_txid, input.prev.vout)?
+                        .map(|p| (p.scripthash, p.value)),
+                };
+                match prev {
+                    Some((sh, value)) => {
+                        input_value = input_value.map(|v| v + value);
+                        if let Some(sh) = sh {
+                            entry.spending.push((prev_txid, input.prev.vout, sh, value));
+                            self.by_scripthash.entry(sh).or_default().insert(entry.txid);
+                        }
+                    }
+                    None => input_value = None,
+                }
             }
-        };
-
-        self.apply_sync_update(sync_update);
-    }
-
-    /// Add a transaction entry to the mempool and update the fee histogram.
-    fn add_entry(&mut self, entry: Entry) {
-        for txi in &entry.tx.input {
-            self.by_spending.insert((txi.previous_output, entry.txid));
-        }
-        for txo in &entry.tx.output {
-            let scripthash = ScriptHash::new(&txo.script_pubkey);
-            self.by_funding.insert((scripthash, entry.txid)); // may have duplicates
+            for (vout, out) in entry.tx.outputs.iter().enumerate() {
+                if let Some(sh) = output_scripthash(hrp, &out.script) {
+                    entry.funding.push((vout as u32, sh, out.value));
+                    self.by_scripthash.entry(sh).or_default().insert(entry.txid);
+                }
+            }
+            let output_value: u64 = entry.tx.outputs.iter().map(|o| o.value).sum();
+            entry.fee = input_value.and_then(|i| i.checked_sub(output_value));
+            if let Some(fee) = entry.fee {
+                rates.push((fee / entry.size.max(1) as u64, entry.size as u64));
+            }
         }
 
-        self.modify_fee_histogram(entry.fee, entry.vsize as i64);
-
-        assert!(
-            self.entries.insert(entry.txid, entry).is_none(),
-            "duplicate mempool txid"
-        );
-    }
-
-    /// Remove a transaction entry from the mempool and update the fee histogram.
-    fn remove_entry(&mut self, txid: Txid) {
-        let entry = self.entries.remove(&txid).expect("missing tx from mempool");
-        for txi in entry.tx.input {
-            self.by_spending.remove(&(txi.previous_output, txid));
+        // Electrum-style histogram: bins of at least 100 kB, highest rate first.
+        rates.sort_unstable_by_key(|r| std::cmp::Reverse(r.0));
+        let mut bins = Vec::new();
+        let mut acc = 0u64;
+        for (rate, size) in rates {
+            acc += size;
+            if acc >= 100_000 {
+                bins.push((rate, acc));
+                acc = 0;
+            }
         }
-        for txo in entry.tx.output {
-            let scripthash = ScriptHash::new(&txo.script_pubkey);
-            self.by_funding.remove(&(scripthash, txid)); // may have misses
+        if acc > 0 {
+            bins.push((0, acc));
         }
-
-        self.modify_fee_histogram(entry.fee, -(entry.vsize as i64));
-    }
-
-    /// Apply a change to the fee histogram. Used when transactions are added or
-    /// removed from the mempool. If `vsize_change` is positive, we increase
-    /// the histogram vsize and TX count in the appropriate bin. If negative,
-    /// we decrease them.
-    fn modify_fee_histogram(&mut self, fee: Amount, vsize_change: i64) {
-        let vsize = vsize_change.unsigned_abs();
-        let bin_index = FeeHistogram::bin_index(fee, vsize);
-        if vsize_change >= 0 {
-            self.fees.insert(bin_index, vsize);
-        } else {
-            self.fees.remove(bin_index, vsize);
-        }
-    }
-}
-
-/// Tracks total virtual size and transaction count by fee rate in sat/vB.
-///
-/// Bin 64 covers `[0, 1)` and includes transactions with fee rates below 1 sat/vB.
-/// For `i` from 1 through 64, bin `64 - i` covers `[2^(i - 1), 2^i)`.
-pub(crate) struct FeeHistogram {
-    vsize: [u64; FeeHistogram::BINS],
-    count: [u64; FeeHistogram::BINS],
-}
-
-impl Default for FeeHistogram {
-    fn default() -> Self {
-        Self {
-            vsize: [0; FeeHistogram::BINS],
-            count: [0; FeeHistogram::BINS],
-        }
-    }
-}
-
-impl FeeHistogram {
-    const BINS: usize = 65; // 0..=64
-
-    fn bin_index(fee: Amount, vsize: u64) -> usize {
-        let fee_rate = fee.to_sat() / vsize;
-        usize::try_from(fee_rate.leading_zeros()).unwrap()
-    }
-
-    fn bin_range(bin_index: usize) -> (u128, u128) {
-        let limit = 1u128 << (FeeHistogram::BINS - bin_index - 1);
-        (limit / 2, limit)
-    }
-
-    fn insert(&mut self, bin_index: usize, vsize: u64) {
-        if let Some(bin) = self.vsize.get_mut(bin_index) {
-            *bin += vsize
-        }
-        if let Some(bin) = self.count.get_mut(bin_index) {
-            *bin += 1
-        }
-    }
-
-    fn remove(&mut self, bin_index: usize, vsize: u64) {
-        if let Some(bin) = self.vsize.get_mut(bin_index) {
-            *bin = bin.checked_sub(vsize).unwrap_or_else(|| {
-                warn!("removing TX from mempool caused bin count to unexpectedly drop below zero");
-                0
-            });
-        }
-        if let Some(bin) = self.count.get_mut(bin_index) {
-            *bin = bin.checked_sub(1).unwrap_or_else(|| {
-                warn!("removing TX from mempool caused bin vsize to unexpectedly drop below zero");
-                0
-            });
-        }
-    }
-}
-
-impl Serialize for FeeHistogram {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut seq = serializer.serialize_seq(Some(self.vsize.len()))?;
-        // https://electrum-protocol.readthedocs.io/en/latest/protocol-methods.html#mempool-get-fee-histogram
-        let fee_rates =
-            (0..FeeHistogram::BINS).map(|i| u64::MAX.checked_shr(i as u32).unwrap_or(0));
-        fee_rates
-            .zip(self.vsize.iter().copied())
-            .skip_while(|(_fee_rate, vsize)| *vsize == 0)
-            .try_for_each(|element| seq.serialize_element(&element))?;
-        seq.end()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::FeeHistogram;
-    use crate::bitcoin::Amount;
-    use serde_json::json;
-
-    #[test]
-    fn test_histogram() {
-        let items = vec![
-            (Amount::from_sat(20), 10),
-            (Amount::from_sat(10), 10),
-            (Amount::from_sat(60), 10),
-            (Amount::from_sat(30), 10),
-            (Amount::from_sat(70), 10),
-            (Amount::from_sat(50), 10),
-            (Amount::from_sat(40), 10),
-            (Amount::from_sat(80), 10),
-            (Amount::from_sat(1), 100),
-        ];
-        let mut hist = FeeHistogram::default();
-        for (amount, vsize) in items {
-            let bin_index = FeeHistogram::bin_index(amount, vsize);
-            hist.insert(bin_index, vsize);
-        }
-        assert_eq!(
-            json!(hist),
-            json!([[15, 10], [7, 40], [3, 20], [1, 10], [0, 100]])
-        );
-
-        {
-            let bin_index = FeeHistogram::bin_index(Amount::from_sat(5), 1); // 5 sat/byte
-            hist.remove(bin_index, 11);
-            assert_eq!(
-                json!(hist),
-                json!([[15, 10], [7, 29], [3, 20], [1, 10], [0, 100]])
-            );
-        }
-
-        {
-            let bin_index = FeeHistogram::bin_index(Amount::from_sat(13), 1); // 13 sat/byte
-            hist.insert(bin_index, 80);
-            assert_eq!(
-                json!(hist),
-                json!([[15, 90], [7, 29], [3, 20], [1, 10], [0, 100]])
-            );
-        }
-
-        {
-            let bin_index = FeeHistogram::bin_index(Amount::from_sat(99), 1); // 99 sat/byte
-            hist.insert(bin_index, 15);
-            assert_eq!(
-                json!(hist),
-                json!([
-                    [127, 15],
-                    [63, 0],
-                    [31, 0],
-                    [15, 90],
-                    [7, 29],
-                    [3, 20],
-                    [1, 10],
-                    [0, 100]
-                ])
-            );
-        }
+        self.histogram = FeeHistogram { bins };
+        Ok(())
     }
 }

@@ -1,11 +1,4 @@
-use crate::bitcoin::{
-    consensus::{deserialize, encode::serialize_hex},
-    hashes::hex::FromHex,
-    hex::DisplayHex,
-    BlockHash, Transaction, Txid,
-};
 use anyhow::{bail, Context, Result};
-use bindex::ScriptHash;
 use rayon::prelude::*;
 use serde_derive::Deserialize;
 use serde_json::{self, json, Value};
@@ -18,16 +11,18 @@ use std::str::FromStr;
 
 use crate::{
     config::{Config, ELECTRS_VERSION},
-    daemon::{extract_bitcoind_error, Daemon},
+    daemon::{node_error, Daemon, NodeError},
     merkle::Proof,
     metrics::{self, Histogram, Metrics},
     signals::Signal,
     status::ScriptHashStatus,
     tracker::Tracker,
+    types::{address_scripthash, BlockHash, ScriptHash, Txid},
 };
 
 const PROTOCOL_VERSION: &str = "1.4";
 const UNKNOWN_FEE: isize = -1; // (allowed by Electrum protocol)
+const MAX_HEADERS: usize = 2016;
 
 const UNSUBSCRIBED_QUERY_MESSAGE: &str = "your wallet uses less efficient method of querying electrs, consider contacting the developer of your wallet. Reason:";
 
@@ -93,29 +88,6 @@ impl From<&TxFromPosArgs> for (usize, usize, bool) {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum BroadcastArgs {
-    Package((Vec<String>,)),
-    PackageVerbose((Vec<String>, bool)),
-}
-
-impl BroadcastArgs {
-    fn txs(&self) -> &[String] {
-        match self {
-            BroadcastArgs::Package((txs,)) => txs,
-            BroadcastArgs::PackageVerbose((txs, _)) => txs,
-        }
-    }
-
-    fn verbose(&self) -> bool {
-        match self {
-            BroadcastArgs::Package(_) => false,
-            BroadcastArgs::PackageVerbose((_, verbose)) => *verbose,
-        }
-    }
-}
-
 enum StandardError {
     ParseError,
     InvalidRequest,
@@ -128,8 +100,7 @@ enum RpcError {
     Standard(StandardError),
     // Electrum-specific errors
     BadRequest(anyhow::Error),
-    DaemonError(jsonrpc::error::RpcError),
-    UnavailableIndex,
+    DaemonError(NodeError),
 }
 
 impl RpcError {
@@ -149,10 +120,6 @@ impl RpcError {
             },
             RpcError::BadRequest(err) => json!({"code": 1, "message": err.to_string()}),
             RpcError::DaemonError(err) => json!({"code": 2, "message": err.message}),
-            RpcError::UnavailableIndex => {
-                // Internal JSON-RPC error (https://www.jsonrpc.org/specification#error_object)
-                json!({"code": -32603, "message": "unavailable index"})
-            }
         }
     }
 }
@@ -164,6 +131,7 @@ pub struct Rpc {
     daemon: Daemon,
     signal: Signal,
     banner: String,
+    hrp: &'static str,
     addr: SocketAddr,
 }
 
@@ -177,15 +145,16 @@ impl Rpc {
             metrics::default_duration_buckets(),
         );
 
-        let tracker = Tracker::new(config, metrics)?;
         let signal = Signal::new();
         let daemon = Daemon::connect(config, signal.exit_flag())?;
+        let tracker = Tracker::new(config, metrics, &daemon)?;
         Ok(Self {
             tracker,
             rpc_duration,
             daemon,
             signal,
             banner: config.server_banner.clone(),
+            hrp: config.network.hrp(),
             addr: config.electrum_rpc_addr,
         })
     }
@@ -199,7 +168,6 @@ impl Rpc {
     }
 
     pub fn update_client(&self, client: &mut Client) -> Result<Vec<String>> {
-        let headers = self.tracker.headers();
         let mut notifications = client
             .scripthashes
             .par_iter_mut()
@@ -217,126 +185,100 @@ impl Rpc {
             .context("failed to update status")?;
 
         if let Some(old_tip) = client.tip {
-            let new_tip = headers.tip().unwrap();
-            if old_tip != new_tip.hash() {
-                client.tip = Some(new_tip.hash());
-                let height = headers.tip_height().unwrap();
-                let header = new_tip.header();
-                notifications.push(notification(
-                    "blockchain.headers.subscribe",
-                    &[json!({"hex": serialize_hex(&header), "height": height})],
-                ));
+            if let Some((height, tip)) = self.tracker.tip() {
+                if old_tip != tip.hash {
+                    client.tip = Some(tip.hash);
+                    notifications.push(notification(
+                        "blockchain.headers.subscribe",
+                        &[json!({"hex": hex::encode(&tip.bytes), "height": height})],
+                    ));
+                }
             }
         }
         Ok(notifications.into_iter().map(|v| v.to_string()).collect())
     }
 
     fn headers_subscribe(&self, client: &mut Client) -> Result<Value> {
-        let headers = self.tracker.headers();
-        let height = headers.tip_height().unwrap();
-        let header = headers.tip().unwrap();
-        client.tip = Some(header.hash());
-        Ok(json!({"hex": serialize_hex(header.header()), "height": height}))
+        let (height, tip) = self
+            .tracker
+            .tip()
+            .ok_or_else(|| anyhow!("no blocks indexed yet"))?;
+        client.tip = Some(tip.hash);
+        Ok(json!({"hex": hex::encode(&tip.bytes), "height": height}))
     }
 
     fn block_header(&self, (height,): (usize,)) -> Result<Value> {
-        let header = match self.tracker.headers().iter_headers().nth(height) {
+        match self.tracker.headers().get(height) {
             None => bail!("no header at {}", height),
-            Some(header) => header,
-        };
-        Ok(json!(serialize_hex(header.header())))
+            Some(header) => Ok(json!(hex::encode(&header.bytes))),
+        }
     }
 
+    /// Canary headers vary in length (they carry the proof vector), so the
+    /// headers also come as a list. `hex` is the same headers back to back.
     fn block_headers(&self, (start_height, count): (usize, usize)) -> Result<Value> {
-        let headers = self.tracker.headers();
-        let max_count = 2016usize;
-        // return only the available block headers
-        let end_height = std::cmp::min(
-            headers.tip_height().map_or(0, |h| h + 1),
-            start_height + std::cmp::min(count, max_count),
-        );
-        let heights = start_height..end_height;
-        let count = heights.len();
-        let hex_headers = headers
-            .iter_headers()
+        let headers: Vec<String> = self
+            .tracker
+            .headers()
+            .iter()
             .skip(start_height)
-            .take(count)
-            .map(|h| serialize_hex(h.header()));
-
-        Ok(json!({"count": count, "hex": String::from_iter(hex_headers), "max": max_count}))
+            .take(std::cmp::min(count, MAX_HEADERS))
+            .map(|h| hex::encode(&h.bytes))
+            .collect();
+        Ok(json!({
+            "count": headers.len(),
+            "hex": String::from_iter(headers.iter().map(String::as_str)),
+            "headers": headers,
+            "max": MAX_HEADERS,
+        }))
     }
 
-    fn estimate_fee(&self, (nblocks,): (u16,)) -> Result<Value> {
-        Ok(self
-            .daemon
-            .estimate_fee(nblocks)?
-            .map(|fee_rate| json!(fee_rate.to_btc()))
-            .unwrap_or_else(|| json!(UNKNOWN_FEE)))
+    /// CANARY per kB: the node's relay fee. Canary has no fee estimator yet.
+    fn estimate_fee(&self, (_nblocks,): (u16,)) -> Result<Value> {
+        match self.daemon.relay_fee_per_byte() {
+            Ok(rate) => Ok(json!(per_kb(rate))),
+            Err(_) => Ok(json!(UNKNOWN_FEE)),
+        }
     }
 
     fn relayfee(&self) -> Result<Value> {
-        Ok(json!(self.daemon.get_relay_fee()?.to_btc())) // [BTC/kB]
+        Ok(json!(per_kb(self.daemon.relay_fee_per_byte()?)))
     }
 
-    fn scripthash_get_balance(
+    fn status_for<'a>(
         &self,
-        client: &Client,
-        (scripthash,): &(ScriptHash,),
-    ) -> Result<Value> {
-        let balance = match client.scripthashes.get(scripthash) {
-            Some(status) => self.tracker.get_balance(status),
+        client: &'a Client,
+        scripthash: &ScriptHash,
+        method: &str,
+    ) -> Result<std::borrow::Cow<'a, ScriptHashStatus>> {
+        match client.scripthashes.get(scripthash) {
+            Some(status) => Ok(std::borrow::Cow::Borrowed(status)),
             None => {
-                info!(
-                    "{} blockchain.scripthash.get_balance called for unsubscribed scripthash",
-                    UNSUBSCRIBED_QUERY_MESSAGE
+                debug!(
+                    "{} {} called for unsubscribed scripthash",
+                    UNSUBSCRIBED_QUERY_MESSAGE, method
                 );
-                self.tracker.get_balance(&self.new_status(*scripthash)?)
+                Ok(std::borrow::Cow::Owned(self.new_status(*scripthash)?))
             }
-        };
-        Ok(json!(balance))
+        }
     }
 
-    fn scripthash_get_history(
-        &self,
-        client: &Client,
-        (scripthash,): &(ScriptHash,),
-    ) -> Result<Value> {
-        let history_entries = match client.scripthashes.get(scripthash) {
-            Some(status) => json!(status.get_history()),
-            None => {
-                info!(
-                    "{} blockchain.scripthash.get_history called for unsubscribed scripthash",
-                    UNSUBSCRIBED_QUERY_MESSAGE
-                );
-                json!(self.new_status(*scripthash)?.get_history())
-            }
-        };
-        Ok(history_entries)
+    fn scripthash_get_balance(&self, client: &Client, scripthash: &ScriptHash) -> Result<Value> {
+        let status = self.status_for(client, scripthash, "get_balance")?;
+        Ok(json!(self.tracker.get_balance(&status)))
     }
 
-    fn scripthash_list_unspent(
-        &self,
-        client: &Client,
-        (scripthash,): &(ScriptHash,),
-    ) -> Result<Value> {
-        let unspent_entries = match client.scripthashes.get(scripthash) {
-            Some(status) => self.tracker.get_unspent(status),
-            None => {
-                info!(
-                    "{} blockchain.scripthash.listunspent called for unsubscribed scripthash",
-                    UNSUBSCRIBED_QUERY_MESSAGE
-                );
-                self.tracker.get_unspent(&self.new_status(*scripthash)?)
-            }
-        };
-        Ok(json!(unspent_entries))
+    fn scripthash_get_history(&self, client: &Client, scripthash: &ScriptHash) -> Result<Value> {
+        let status = self.status_for(client, scripthash, "get_history")?;
+        Ok(json!(status.get_history()))
     }
 
-    fn scripthash_subscribe(
-        &self,
-        client: &mut Client,
-        (scripthash,): &(ScriptHash,),
-    ) -> Result<Value> {
+    fn scripthash_list_unspent(&self, client: &Client, scripthash: &ScriptHash) -> Result<Value> {
+        let status = self.status_for(client, scripthash, "listunspent")?;
+        Ok(json!(self.tracker.get_unspent(&status)))
+    }
+
+    fn scripthash_subscribe(&self, client: &mut Client, scripthash: &ScriptHash) -> Result<Value> {
         self.scripthashes_subscribe(client, &[*scripthash])
             .next()
             .unwrap()
@@ -345,7 +287,7 @@ impl Rpc {
     fn scripthash_unsubscribe(
         &self,
         client: &mut Client,
-        (scripthash,): &(ScriptHash,),
+        scripthash: &ScriptHash,
     ) -> Result<Value> {
         let removed = client.scripthashes.remove(scripthash).is_some();
         Ok(json!(removed))
@@ -387,68 +329,59 @@ impl Rpc {
         Ok(status)
     }
 
-    fn transaction_broadcast(&self, (tx_hex,): &(String,)) -> Result<Value> {
-        let txid = self.daemon.broadcast(&tx_from_hex(tx_hex)?)?;
-        Ok(json!(txid))
+    /// Script hash of a Canary address on this server's network.
+    fn address_scripthash(&self, address: &str) -> Result<ScriptHash> {
+        let lower = address.trim().to_lowercase();
+        ensure!(
+            lower.starts_with(&format!("{}1", self.hrp)),
+            "{:?} is not a {} address",
+            address,
+            self.hrp
+        );
+        Ok(address_scripthash(&lower))
     }
 
-    fn transaction_broadcast_package(&self, args: &BroadcastArgs) -> Result<Value> {
-        let txs: Vec<Transaction> = args
-            .txs()
-            .iter()
-            .map(|s| tx_from_hex(s))
-            .collect::<Result<_>>()?;
-        let response = self.daemon.submitpackage(&txs)?;
-        if args.verbose() {
-            return Ok(response);
-        }
-        let build_result = || -> Option<Value> {
-            let success = response.get("package_msg")? == &json!("success");
-
-            let mut errors = vec![];
-            for tx in response.get("tx-results")?.as_object()?.values() {
-                let tx_obj = tx.as_object()?;
-                if let Some(error) = tx_obj.get("error") {
-                    let txid = tx_obj.get("txid");
-                    errors.push(json!({"error": error, "txid": txid}));
-                }
-            }
-            Some(if errors.is_empty() {
-                json!({"success": success})
-            } else {
-                json!({"success": success, "errors": errors})
-            })
-        };
-        build_result().ok_or(anyhow!("Unexpected `submitpackage` response"))
+    fn transaction_broadcast(&self, (tx_hex,): &(String,)) -> Result<Value> {
+        let txid = self.daemon.broadcast(tx_hex)?;
+        Ok(json!(txid))
     }
 
     fn transaction_get(&self, args: &TxGetArgs) -> Result<Value> {
         let (txid, verbose) = args.into();
-        if verbose {
-            let blockhash = self
-                .tracker
-                .lookup_transaction(txid)?
-                .map(|(blockhash, _tx)| blockhash);
-            return self.daemon.get_transaction(&txid, blockhash, verbose);
-        }
-        // use internal index to load confirmed transaction
-        if let Some(tx_hex) = self
-            .tracker
-            .lookup_transaction(txid)?
-            .map(|(_blockhash, tx)| tx.to_lower_hex_string())
-        {
+        let raw = self
+            .daemon
+            .raw_transaction(txid)?
+            .ok_or_else(|| anyhow!("unknown transaction {}", txid))?;
+        let tx_hex = hex::encode(&raw.bytes);
+        if !verbose {
             return Ok(json!(tx_hex));
         }
-        // load unconfirmed transaction via RPC
-        Ok(json!(self.daemon.get_transaction(&txid, None, verbose)?))
+        let height = raw.blockhash.and_then(|hash| self.tracker.height_of(&hash));
+        let tip = self.tracker.tip().map(|(h, _)| h);
+        let confirmations = match (height, tip) {
+            (Some(h), Some(t)) if t >= h => t - h + 1,
+            _ => 0,
+        };
+        Ok(json!({
+            "txid": txid,
+            "hex": tx_hex,
+            "size": raw.bytes.len(),
+            "blockhash": raw.blockhash,
+            "height": height,
+            "confirmations": confirmations,
+        }))
+    }
+
+    fn block_hash_at(&self, height: usize) -> Result<BlockHash> {
+        match self.tracker.headers().get(height) {
+            None => bail!("missing block at {}", height),
+            Some(header) => Ok(header.hash),
+        }
     }
 
     fn transaction_get_merkle(&self, (txid, height): &(Txid, usize)) -> Result<Value> {
-        let blockhash = match self.tracker.headers().iter_headers().nth(*height) {
-            None => bail!("missing block at {}", height),
-            Some(header) => header.hash(),
-        };
-        let txids = self.daemon.get_block_txids(blockhash)?;
+        let blockhash = self.block_hash_at(*height)?;
+        let txids = self.daemon.block_txids(blockhash)?;
         match txids.iter().position(|current_txid| *current_txid == *txid) {
             None => bail!("missing txid {} in block {}", txid, blockhash),
             Some(position) => {
@@ -464,11 +397,8 @@ impl Rpc {
 
     fn transaction_from_pos(&self, args: &TxFromPosArgs) -> Result<Value> {
         let (height, tx_pos, merkle) = args.into();
-        let blockhash = match self.tracker.headers().iter_headers().nth(height) {
-            None => bail!("missing block at {}", height),
-            Some(header) => header.hash(),
-        };
-        let txids = self.daemon.get_block_txids(blockhash)?;
+        let blockhash = self.block_hash_at(height)?;
+        let txids = self.daemon.block_txids(blockhash)?;
         if tx_pos >= txids.len() {
             bail!("invalid tx_pos {} in block at height {}", tx_pos, height);
         }
@@ -487,7 +417,7 @@ impl Rpc {
     }
 
     fn server_id(&self) -> String {
-        format!("electrs/{}", ELECTRS_VERSION)
+        format!("canary-electrs/{}", ELECTRS_VERSION)
     }
 
     fn version(&self, (client_id, client_version): &(String, VersionRequest)) -> Result<Value> {
@@ -500,8 +430,9 @@ impl Rpc {
     }
 
     fn features(&self) -> Result<Value> {
+        let genesis = self.tracker.headers().first().map(|h| h.hash);
         Ok(json!({
-            "genesis_hash": self.tracker.headers().genesis().unwrap().hash(),
+            "genesis_hash": genesis,
             "hosts": {
                 self.addr.ip().to_string(): {
                     "tcp_port": self.addr.port()
@@ -511,7 +442,11 @@ impl Rpc {
             "protocol_min": PROTOCOL_VERSION,
             "pruning": null,
             "server_version": self.server_id(),
-            "hash_function": "sha256"
+            "hash_function": "sha256",
+            "coin": "canary",
+            "address_prefix": self.hrp,
+            "scripthash": "sha256 of the lowercase address text",
+            "merkle": "sha3 'canary-merkle-v1' over left||right; odd levels padded with the zero hash",
         }))
     }
 
@@ -584,16 +519,6 @@ impl Rpc {
             Err(response) => return response, // params parsing may fail - the response contains request id
         };
         self.rpc_duration.observe_duration(&call.method, || {
-            if self.tracker.status().is_err() {
-                // Allow only a few RPC (for sync status notification) not requiring index DB being compacted.
-                match &call.params {
-                    Params::BlockHeader(_)
-                    | Params::BlockHeaders(_)
-                    | Params::HeadersSubscribe
-                    | Params::Version(_) => (),
-                    _ => return error_msg(&call.id, RpcError::UnavailableIndex),
-                };
-            }
             let result = match &call.params {
                 Params::Banner => Ok(json!(self.banner)),
                 Params::BlockHeader(args) => self.block_header(*args),
@@ -606,15 +531,25 @@ impl Rpc {
                 Params::PeersSubscribe => Ok(json!([])),
                 Params::Ping => Ok(Value::Null),
                 Params::RelayFee => self.relayfee(),
-                Params::ScriptHashGetBalance(args) => self.scripthash_get_balance(client, args),
-                Params::ScriptHashGetHistory(args) => self.scripthash_get_history(client, args),
-                Params::ScriptHashListUnspent(args) => self.scripthash_list_unspent(client, args),
-                Params::ScriptHashSubscribe(args) => self.scripthash_subscribe(client, args),
-                Params::ScriptHashUnsubscribe(args) => self.scripthash_unsubscribe(client, args),
+                Params::ScriptHashGetBalance((sh,)) => self.scripthash_get_balance(client, sh),
+                Params::ScriptHashGetHistory((sh,)) => self.scripthash_get_history(client, sh),
+                Params::ScriptHashListUnspent((sh,)) => self.scripthash_list_unspent(client, sh),
+                Params::ScriptHashSubscribe((sh,)) => self.scripthash_subscribe(client, sh),
+                Params::ScriptHashUnsubscribe((sh,)) => self.scripthash_unsubscribe(client, sh),
+                Params::AddressGetBalance((a,)) => self
+                    .address_scripthash(a)
+                    .and_then(|sh| self.scripthash_get_balance(client, &sh)),
+                Params::AddressGetHistory((a,)) => self
+                    .address_scripthash(a)
+                    .and_then(|sh| self.scripthash_get_history(client, &sh)),
+                Params::AddressListUnspent((a,)) => self
+                    .address_scripthash(a)
+                    .and_then(|sh| self.scripthash_list_unspent(client, &sh)),
+                Params::AddressSubscribe((a,)) => self
+                    .address_scripthash(a)
+                    .and_then(|sh| self.scripthash_subscribe(client, &sh)),
+                Params::AddressScriptHash((a,)) => self.address_scripthash(a).map(|sh| json!(sh)),
                 Params::TransactionBroadcast(args) => self.transaction_broadcast(args),
-                Params::TransactionBroadcastPackage(args) => {
-                    self.transaction_broadcast_package(args)
-                }
                 Params::TransactionGet(args) => self.transaction_get(args),
                 Params::TransactionGetMerkle(args) => self.transaction_get_merkle(args),
                 Params::TransactionFromPosition(args) => self.transaction_from_pos(args),
@@ -625,13 +560,17 @@ impl Rpc {
     }
 }
 
+/// Feathers per byte -> CANARY per kB.
+fn per_kb(feathers_per_byte: u64) -> f64 {
+    (feathers_per_byte * 1000) as f64 / canary_primitives::FEATHERS_PER_CANARY as f64
+}
+
 #[derive(Deserialize)]
 enum Params {
     Banner,
     BlockHeader((usize,)),
     BlockHeaders((usize, usize)),
     TransactionBroadcast((String,)),
-    TransactionBroadcastPackage(BroadcastArgs),
     Donation,
     EstimateFee((u16,)),
     Features,
@@ -645,6 +584,11 @@ enum Params {
     ScriptHashListUnspent((ScriptHash,)),
     ScriptHashSubscribe((ScriptHash,)),
     ScriptHashUnsubscribe((ScriptHash,)),
+    AddressGetBalance((String,)),
+    AddressGetHistory((String,)),
+    AddressListUnspent((String,)),
+    AddressSubscribe((String,)),
+    AddressScriptHash((String,)),
     TransactionGet(TxGetArgs),
     TransactionGetMerkle((Txid, usize)),
     TransactionFromPosition(TxFromPosArgs),
@@ -664,10 +608,12 @@ impl Params {
             "blockchain.scripthash.listunspent" => Params::ScriptHashListUnspent(convert(params)?),
             "blockchain.scripthash.subscribe" => Params::ScriptHashSubscribe(convert(params)?),
             "blockchain.scripthash.unsubscribe" => Params::ScriptHashUnsubscribe(convert(params)?),
+            "blockchain.address.get_balance" => Params::AddressGetBalance(convert(params)?),
+            "blockchain.address.get_history" => Params::AddressGetHistory(convert(params)?),
+            "blockchain.address.listunspent" => Params::AddressListUnspent(convert(params)?),
+            "blockchain.address.subscribe" => Params::AddressSubscribe(convert(params)?),
+            "blockchain.address.get_scripthash" => Params::AddressScriptHash(convert(params)?),
             "blockchain.transaction.broadcast" => Params::TransactionBroadcast(convert(params)?),
-            "blockchain.transaction.broadcast_package" => {
-                Params::TransactionBroadcastPackage(convert(params)?)
-            }
             "blockchain.transaction.get" => Params::TransactionGet(convert(params)?),
             "blockchain.transaction.get_merkle" => Params::TransactionGetMerkle(convert(params)?),
             "blockchain.transaction.id_from_pos" => {
@@ -711,10 +657,7 @@ impl Call {
             Ok(value) => result_msg(&self.id, value),
             Err(err) => {
                 warn!("RPC {} failed: {:#}", self.method, err);
-                match err
-                    .downcast_ref::<jsonrpc::Error>()
-                    .and_then(extract_bitcoind_error)
-                {
+                match node_error(&err) {
                     Some(e) => error_msg(&self.id, RpcError::DaemonError(e.clone())),
                     None => error_msg(&self.id, RpcError::BadRequest(err)),
                 }
@@ -818,12 +761,6 @@ fn check_between(version_str: &str, min_str: &str, max_str: &str) -> Result<()> 
         bail!("version {} > {}", version, max);
     }
     Ok(())
-}
-
-fn tx_from_hex(tx_hex: &str) -> Result<Transaction> {
-    let tx_bytes = Vec::from_hex(tx_hex).context("non-hex transaction")?;
-    let tx = deserialize(&tx_bytes).context("invalid transaction")?;
-    Ok(tx)
 }
 
 #[cfg(test)]

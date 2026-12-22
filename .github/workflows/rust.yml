@@ -1,60 +1,31 @@
-name: electrs
+name: canary-electrs
 
 on:
   push:
     branches:
       - master
   pull_request:
-  schedule:
-    - cron: "0 0 * * *" # once a day
 
 jobs:
   build:
-    name: Build
-
-    runs-on: ${{ matrix.os }}
-
+    name: Build and test
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
-        os: [ubuntu-24.04]
-        build-args:
-          [
-            --locked --features metrics_process,
-            --locked --no-default-features,
-            --locked
-          ]
-
+        build-args: [--locked, --locked --no-default-features]
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-
-      - name: Install Rust
-        run: rustup component add rustfmt clippy
-
-      - name: Install other dependencies
-        run: sudo apt install build-essential libclang-dev
-
+      - name: Install build tools
+        run: sudo apt install build-essential clang
       - name: Format
         run: cargo fmt --all -- --check
-
       - name: Build
-        run: cargo build ${{ matrix.build-args }} --all
-
+        run: cargo build ${{ matrix.build-args }}
+      # Includes tests/devnet.rs: real Canary devnet nodes, mining, a payment and a reorg.
       - name: Test
-        run: cargo test  ${{ matrix.build-args }} --all
-
+        run: cargo test ${{ matrix.build-args }}
       - name: Clippy
-        run: cargo clippy -- -D warnings
-
-  integration:
-    name: Integration
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-      - name: Build
-        run: docker build -f Dockerfile.ci . --rm -t electrs:tests
-      - name: Test
-        run: docker run -v $PWD/contrib/:/contrib -v $PWD/tests/:/tests --rm electrs:tests bash /tests/run.sh
+        run: cargo clippy ${{ matrix.build-args }} --all-targets -- -D warnings

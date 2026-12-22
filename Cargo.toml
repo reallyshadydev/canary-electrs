@@ -1,17 +1,23 @@
 [package]
-name = "electrs"
-version = "0.12.1"
-authors = ["Roman Zeyde <me@romanzey.de>"]
-description = "An efficient re-implementation of Electrum Server in Rust"
+name = "canary-electrs"
+version = "0.1.0"
+authors = ["Roman Zeyde <me@romanzey.de>", "canary-electrs contributors"]
+description = "Electrum server for Canary, forked from romanz/electrs"
 license = "MIT"
-homepage = "https://github.com/romanz/electrs"
-repository = "https://github.com/romanz/electrs"
-keywords = ["bitcoin", "electrum", "server", "index", "database"]
-documentation = "https://docs.rs/electrs/"
+homepage = "https://github.com/reallyshadydev/canary-electrs"
+repository = "https://github.com/reallyshadydev/canary-electrs"
+keywords = ["canary", "electrum", "server", "index", "database"]
 readme = "README.md"
 edition = "2021"
 rust-version = "1.85.0"
 build = "build.rs"
+
+[lib]
+name = "electrs"
+
+[[bin]]
+name = "canary-electrs"
+path = "src/bin/electrs.rs"
 
 [features]
 default = ["metrics"]
@@ -23,18 +29,22 @@ spec = "internal/config_specification.toml"
 
 [dependencies]
 anyhow = "1.0"
-bindex = { version = "0.1.3", default-features = false, features = ["bitcoin_serde"] }
+base64 = "0.22"
+canary-consensus = { git = "https://github.com/CrimsonLuckyLabs/Canary-Coin", rev = "6b9ee72c7a7c7a61fb2f7c4f1199b014d1ffae7b" }
+canary-primitives = { git = "https://github.com/CrimsonLuckyLabs/Canary-Coin", rev = "6b9ee72c7a7c7a61fb2f7c4f1199b014d1ffae7b" }
 configure_me = "0.4"
 crossbeam-channel = "0.5"
 dirs-next = "2.0"
 env_logger = "0.10"
-jsonrpc = { version = "0.21.0", default-features = false, features = ["bitreq_http"]}
+hex = "0.4"
 log = "0.4"
 prometheus = { version = "0.14", optional = true }
 rayon = "1.12"
+redb = "2.6"
 serde = "1.0.184"
 serde_derive = "1.0.184"
 serde_json = "1.0"
+sha2 = "0.10"
 tiny_http = { version = "0.12", optional = true }
 
 [target.'cfg(windows)'.dependencies]
@@ -47,6 +57,5 @@ signal-hook = "0.4"
 configure_me_codegen = { version = "0.4.8", default-features = false }
 
 [dev-dependencies]
-bitcoin-test-data = "0.2.0"
-hex_lit = "0.1.1"
+canary-node = { git = "https://github.com/CrimsonLuckyLabs/Canary-Coin", rev = "6b9ee72c7a7c7a61fb2f7c4f1199b014d1ffae7b" }
 tempfile = "3.25"

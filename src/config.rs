@@ -1,4 +1,3 @@
-use crate::bitcoin::Network;
 use crate::types::Auth;
 use dirs_next::home_dir;
 
@@ -87,60 +86,93 @@ impl ResolvAddr {
     }
 }
 
-/// This newtype implements `ParseArg` for `Network`.
-#[derive(Deserialize)]
-pub struct BitcoinNetwork(Network);
+/// The Canary network to index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CanaryNetwork {
+    #[default]
+    Mainnet,
+    Testnet,
+    Devnet,
+}
 
-impl Default for BitcoinNetwork {
-    fn default() -> Self {
-        BitcoinNetwork(Network::Bitcoin)
+impl CanaryNetwork {
+    /// Node RPC port, as in canary-consensus `NetworkParams`.
+    fn rpc_port(self) -> u16 {
+        match self {
+            CanaryNetwork::Mainnet => 18_621,
+            CanaryNetwork::Testnet => 18_521,
+            CanaryNetwork::Devnet => 18_421,
+        }
+    }
+
+    fn electrum_port(self) -> u16 {
+        match self {
+            CanaryNetwork::Mainnet => 50_021,
+            CanaryNetwork::Testnet => 50_121,
+            CanaryNetwork::Devnet => 50_221,
+        }
+    }
+
+    fn monitoring_port(self) -> u16 {
+        match self {
+            CanaryNetwork::Mainnet => 4_234,
+            CanaryNetwork::Testnet => 14_234,
+            CanaryNetwork::Devnet => 24_234,
+        }
+    }
+
+    /// Address prefix (bech32 human-readable part).
+    pub fn hrp(self) -> &'static str {
+        match self {
+            CanaryNetwork::Mainnet => canary_consensus::MAINNET_HRP,
+            CanaryNetwork::Testnet => canary_consensus::TESTNET_HRP,
+            CanaryNetwork::Devnet => canary_consensus::DEVNET_HRP,
+        }
+    }
+
+    /// The name `getblockchaininfo` reports.
+    pub fn name(self) -> &'static str {
+        match self {
+            CanaryNetwork::Mainnet => "mainnet",
+            CanaryNetwork::Testnet => "testnet",
+            CanaryNetwork::Devnet => "devnet",
+        }
     }
 }
 
-impl FromStr for BitcoinNetwork {
-    type Err = <Network as FromStr>::Err;
+impl FromStr for CanaryNetwork {
+    type Err = String;
 
     fn from_str(string: &str) -> std::result::Result<Self, Self::Err> {
-        Network::from_str(string).map(BitcoinNetwork)
+        match string {
+            "mainnet" | "main" => Ok(CanaryNetwork::Mainnet),
+            "testnet" | "test" => Ok(CanaryNetwork::Testnet),
+            "devnet" | "dev" => Ok(CanaryNetwork::Devnet),
+            other => Err(format!("unknown network {:?}", other)),
+        }
     }
 }
 
-impl ::configure_me::parse_arg::ParseArgFromStr for BitcoinNetwork {
-    fn describe_type<W: fmt::Write>(mut writer: W) -> fmt::Result {
-        write!(
-            writer,
-            "either 'bitcoin', 'testnet', 'testnet4', 'regtest' or 'signet'"
-        )
-    }
-}
-
-impl From<BitcoinNetwork> for Network {
-    fn from(network: BitcoinNetwork) -> Network {
-        network.0
+impl ::configure_me::parse_arg::ParseArgFromStr for CanaryNetwork {
+    fn describe_type<W: fmt::Write>(mut writer: W) -> std::fmt::Result {
+        write!(writer, "either 'mainnet', 'testnet' or 'devnet'")
     }
 }
 
 /// Parsed and post-processed configuration
-#[allow(dead_code)]
 #[derive(Debug)]
 pub struct Config {
-    // See below for the documentation of each field:
-    pub network: Network,
+    pub network: CanaryNetwork,
     pub db_dir: PathBuf,
-    pub db_log_dir: Option<PathBuf>,
-    pub db_parallelism: u8,
     pub daemon_auth: SensitiveAuth,
     pub daemon_rpc_addr: SocketAddr,
     pub electrum_rpc_addr: SocketAddr,
     pub monitoring_addr: SocketAddr,
     pub wait_duration: Duration,
     pub jsonrpc_timeout: Duration,
-    pub index_lookup_limit: Option<usize>,
-    pub reindex_last_blocks: usize,
-    pub auto_reindex: bool,
     pub ignore_mempool: bool,
     pub sync_once: bool,
-    pub skip_block_download_wait: bool,
     pub disable_electrum_rpc: bool,
     pub server_banner: String,
 }
@@ -172,17 +204,17 @@ fn default_daemon_dir() -> PathBuf {
         eprintln!("Error: unknown home directory");
         std::process::exit(1)
     });
-    home.push(".bitcoin");
+    home.push(".canary");
     home
 }
 
 fn default_config_files() -> Vec<OsString> {
-    let mut files = vec![OsString::from("electrs.toml")]; // cwd
+    let mut files = Vec::with_capacity(2);
     if let Some(mut path) = home_dir() {
-        path.extend([".electrs", "config.toml"]);
-        files.push(OsString::from(path)) // home directory
+        path.extend(&[".canary-electrs", "config.toml"]);
+        files.push(OsString::from(path));
     }
-    files.push(OsString::from("/etc/electrs/config.toml")); // system-wide
+    files.push(OsString::from("/etc/canary-electrs/config.toml"));
     files
 }
 
@@ -191,38 +223,17 @@ impl Config {
     pub fn from_args() -> Config {
         use internal::prelude::ResultExt;
 
-        let (mut config, _args) =
+        let (config, _args) =
             internal::prelude::Config::including_optional_config_files(default_config_files())
                 .unwrap_or_exit();
 
-        let default_daemon_rpc_port = match config.network {
-            Network::Bitcoin => 8332,
-            Network::Testnet => 18332,
-            Network::Testnet4 => 48332,
-            Network::Regtest => 18443,
-            Network::Signet => 38332,
-        };
-        let default_electrum_port = match config.network {
-            Network::Bitcoin => 50001,
-            Network::Testnet => 60001,
-            Network::Testnet4 => 40001,
-            Network::Regtest => 60401,
-            Network::Signet => 60601,
-        };
-        let default_monitoring_port = match config.network {
-            Network::Bitcoin => 4224,
-            Network::Testnet => 14224,
-            Network::Testnet4 => 44224,
-            Network::Regtest => 24224,
-            Network::Signet => 34224,
-        };
-
+        let network = config.network;
         let daemon_rpc_addr: SocketAddr = config.daemon_rpc_addr.map_or(
-            (DEFAULT_SERVER_ADDRESS, default_daemon_rpc_port).into(),
+            (DEFAULT_SERVER_ADDRESS, network.rpc_port()).into(),
             ResolvAddr::resolve_or_exit,
         );
         let electrum_rpc_addr: SocketAddr = config.electrum_rpc_addr.map_or(
-            (DEFAULT_SERVER_ADDRESS, default_electrum_port).into(),
+            (DEFAULT_SERVER_ADDRESS, network.electrum_port()).into(),
             ResolvAddr::resolve_or_exit,
         );
         #[cfg(not(feature = "metrics"))]
@@ -233,45 +244,22 @@ impl Config {
             }
         }
         let monitoring_addr: SocketAddr = config.monitoring_addr.map_or(
-            (DEFAULT_SERVER_ADDRESS, default_monitoring_port).into(),
+            (DEFAULT_SERVER_ADDRESS, network.monitoring_port()).into(),
             ResolvAddr::resolve_or_exit,
         );
 
-        match config.network {
-            Network::Bitcoin => (),
-            Network::Testnet => config.daemon_dir.push("testnet3"),
-            Network::Testnet4 => config.daemon_dir.push("testnet4"),
-            Network::Regtest => config.daemon_dir.push("regtest"),
-            Network::Signet => config.daemon_dir.push("signet"),
-        }
-
-        let mut deprecated_options_used = false;
-
-        if config.timestamp {
-            eprintln!(
-                "Error: `timestamp` is deprecated, timestamps on logs is (and was) always \
-                enabled, please remove this option."
-            );
-            deprecated_options_used = true;
-        }
-
         if config.verbose > 0 {
             eprintln!("Error: please use `log_filters` to set logging verbosity",);
-            deprecated_options_used = true;
-        }
-
-        if deprecated_options_used {
             std::process::exit(1);
         }
 
-        let daemon_dir = &config.daemon_dir;
         let daemon_auth = SensitiveAuth(match (config.auth, config.cookie_file) {
-            (None, None) => Auth::CookieFile(daemon_dir.join(".cookie")),
+            (None, None) => Auth::CookieFile(config.daemon_dir.join("rpc.cookie")),
             (None, Some(cookie_file)) => Auth::CookieFile(cookie_file),
             (Some(auth), None) => {
                 let parts: Vec<&str> = auth.splitn(2, ':').collect();
                 if parts.len() != 2 {
-                    eprintln!("Error: auth cookie doesn't contain colon");
+                    eprintln!("Error: auth doesn't contain colon");
                     std::process::exit(1);
                 }
                 Auth::UserPass(parts[0].to_owned(), parts[1].to_owned())
@@ -281,13 +269,6 @@ impl Config {
                 std::process::exit(1);
             }
         });
-
-        let log_filters = config.log_filters;
-
-        let index_lookup_limit = match config.index_lookup_limit {
-            0 => None,
-            _ => Some(config.index_lookup_limit),
-        };
 
         if config.jsonrpc_timeout_secs <= config.wait_duration_secs {
             eprintln!(
@@ -302,28 +283,23 @@ impl Config {
             std::process::exit(0);
         }
 
+        let log_filters = config.log_filters;
         let config = Config {
-            network: config.network,
-            db_dir: config.db_dir,
-            db_log_dir: config.db_log_dir,
-            db_parallelism: config.db_parallelism,
+            network,
+            db_dir: config.db_dir.join(network.name()),
             daemon_auth,
             daemon_rpc_addr,
             electrum_rpc_addr,
             monitoring_addr,
             wait_duration: Duration::from_secs(config.wait_duration_secs),
             jsonrpc_timeout: Duration::from_secs(config.jsonrpc_timeout_secs),
-            index_lookup_limit,
-            reindex_last_blocks: config.reindex_last_blocks,
-            auto_reindex: config.auto_reindex,
             ignore_mempool: config.ignore_mempool,
             sync_once: config.sync_once,
-            skip_block_download_wait: config.skip_block_download_wait,
             disable_electrum_rpc: config.disable_electrum_rpc,
             server_banner: config.server_banner,
         };
         eprintln!(
-            "Starting electrs {} on {} {} with {:?}",
+            "Starting canary-electrs {} on {} {} with {:?}",
             ELECTRS_VERSION, ARCH, OS, config
         );
         let mut builder = env_logger::Builder::from_default_env();
