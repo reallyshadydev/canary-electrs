@@ -3,7 +3,7 @@
 //! They return decoded blocks, transactions and address pages as JSON, so a
 //! web front end needs no Canary code and no node credentials of its own.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use canary_consensus::{
@@ -22,6 +22,8 @@ use crate::{
 const MAX_BLOCKS_PAGE: u64 = 25;
 const MAX_BLOCK_TXS: usize = 500;
 const MAX_ADDRESS_PAGE: usize = 50;
+/// Addresses per `canary.wallet` / `canary.wallet_history` call.
+const MAX_WALLET_ADDRESSES: usize = 200;
 const MAX_MEMPOOL_LIST: usize = 100;
 const MAX_CHART_BLOCKS: u64 = 2_000;
 const MAX_RICH_LIST: usize = 200;
@@ -52,6 +54,19 @@ fn param_u64(params: &Value, i: usize) -> Result<Option<u64>> {
     }
 }
 
+fn param_addresses(params: &Value, i: usize) -> Result<Vec<String>> {
+    let list = param(params, i)
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("expected a list of addresses"))?;
+    list.iter()
+        .map(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .ok_or_else(|| anyhow!("addresses must be strings"))
+        })
+        .collect()
+}
+
 fn param_str(params: &Value, i: usize) -> Result<String> {
     param(params, i)
         .and_then(Value::as_str)
@@ -72,6 +87,12 @@ impl Explorer<'_> {
                 param_u64(params, 2)?.unwrap_or(25) as usize,
             ),
             "canary.mempool" => self.mempool(),
+            "canary.wallet" => self.wallet(&param_addresses(params, 0)?),
+            "canary.wallet_history" => self.wallet_history(
+                &param_addresses(params, 0)?,
+                param_u64(params, 1)?.unwrap_or(0) as usize,
+                param_u64(params, 2)?.unwrap_or(25) as usize,
+            ),
             "canary.search" => self.search(&param_str(params, 0)?),
             "canary.overview" => self.overview(),
             "canary.chart" => self.chart(
@@ -394,6 +415,179 @@ impl Explorer<'_> {
             "offset": offset,
             "txs": rows,
         }))
+    }
+
+    fn wallet_address(&self, address: &str) -> Result<String> {
+        let lower = address.trim().to_lowercase();
+        ensure!(
+            lower.starts_with(&format!("{}1", self.hrp)) && lower.len() < 200,
+            "{:?} is not a {} address",
+            address,
+            self.hrp
+        );
+        Ok(lower)
+    }
+
+    /// Light-wallet view of up to `MAX_WALLET_ADDRESSES` addresses: whether each
+    /// was ever used, its balance, and its unspent outputs. Outputs a mempool
+    /// transaction already spends are left out; mempool outputs have height 0.
+    /// `coinbase` and `mature` follow the node wallet's rule (a block reward
+    /// spends once tip - height >= coinbase_maturity).
+    fn wallet(&self, addresses: &[String]) -> Result<Value> {
+        ensure!(
+            addresses.len() <= MAX_WALLET_ADDRESSES,
+            "at most {} addresses per call",
+            MAX_WALLET_ADDRESSES
+        );
+        let tip = self.tip_height()?;
+        let maturity = self.params().coinbase_maturity;
+        let mut rows = Vec::new();
+        for address in addresses {
+            let lower = self.wallet_address(address)?;
+            let sh = address_scripthash(&lower);
+            let mut status = ScriptHashStatus::new(sh);
+            self.tracker.update_scripthash_status(&mut status)?;
+            let balance = status.get_balance();
+            let mut utxos = Vec::new();
+            for u in status.get_unspent() {
+                // Only a recent confirmed output can still be an immature reward.
+                let mut coinbase = false;
+                if u.height > 0 && tip.saturating_sub(u.height) < maturity {
+                    if let Some((tx, _, _)) = self.fetch_tx(u.tx_hash)? {
+                        coinbase = is_coinbase(&tx);
+                    }
+                }
+                let mature = !coinbase || tip.saturating_sub(u.height) >= maturity;
+                utxos.push(json!({
+                    "txid": u.tx_hash,
+                    "vout": u.tx_pos,
+                    "value": u.value,
+                    "height": u.height,
+                    "coinbase": coinbase,
+                    "mature": mature,
+                    "matures_at": if coinbase { Some(u.height + maturity) } else { None },
+                }));
+            }
+            rows.push(json!({
+                "address": lower,
+                "used": !status.get_history().is_empty(),
+                "tx_count": status.get_history().len(),
+                "confirmed": balance.confirmed,
+                "unconfirmed": balance.unconfirmed,
+                "utxos": utxos,
+            }));
+        }
+        Ok(json!({
+            "height": tip,
+            "coinbase_maturity": maturity,
+            "relay_fee_per_byte": self.params().relay_fee_feathers_per_byte,
+            "addresses": rows,
+        }))
+    }
+
+    /// One activity list for a set of addresses (a wallet), newest first. Each
+    /// row nets what the set received against what it spent, so change back
+    /// to the wallet is not counted as a payment.
+    fn wallet_history(&self, addresses: &[String], offset: usize, limit: usize) -> Result<Value> {
+        ensure!(
+            addresses.len() <= MAX_WALLET_ADDRESSES,
+            "at most {} addresses per call",
+            MAX_WALLET_ADDRESSES
+        );
+        let mut mine = HashSet::new();
+        let mut hashes = HashSet::new();
+        let mut entries: HashMap<Txid, i64> = HashMap::new();
+        for address in addresses {
+            let lower = self.wallet_address(address)?;
+            let sh = address_scripthash(&lower);
+            let mut status = ScriptHashStatus::new(sh);
+            self.tracker.update_scripthash_status(&mut status)?;
+            for e in status.get_history() {
+                entries.insert(e.tx_hash, e.height);
+            }
+            hashes.insert(sh);
+            mine.insert(lower);
+        }
+        // mempool first (height 0 / -1), then by height, newest first
+        let mut list: Vec<(Txid, i64)> = entries.into_iter().collect();
+        list.sort_by_key(|(txid, h)| {
+            let key = if *h <= 0 { i64::MAX } else { *h };
+            (std::cmp::Reverse(key), *txid)
+        });
+        let total = list.len();
+        let limit = limit.clamp(1, MAX_ADDRESS_PAGE);
+        let index = self.tracker.index();
+        let mut rows = Vec::new();
+        for (txid, height) in list.into_iter().skip(offset).take(limit) {
+            let Some((tx, size, _)) = self.fetch_tx(txid)? else {
+                continue;
+            };
+            let coinbase = is_coinbase(&tx);
+            let mut received = 0u64;
+            let mut out_total = 0u64;
+            let mut counterparty = None;
+            for out in &tx.outputs {
+                out_total += out.value;
+                match script_address(self.hrp, &out.script) {
+                    Some(a) if mine.contains(&a) => received += out.value,
+                    Some(a) if counterparty.is_none() => counterparty = Some(a),
+                    _ => {}
+                }
+            }
+            let mut spent = 0u64;
+            let mut in_total = 0u64;
+            let mut from = None;
+            if !coinbase {
+                for input in &tx.inputs {
+                    let prev_txid: Txid = input.prev.txid.into();
+                    let prev = match index.prevout(&prev_txid, input.prev.vout)? {
+                        Some(p) => Some((p.scripthash, p.value)),
+                        None => self.tracker.mempool().output(&prev_txid, input.prev.vout),
+                    };
+                    if let Some((sh, value)) = prev {
+                        in_total += value;
+                        if sh.map(|sh| hashes.contains(&sh)).unwrap_or(false) {
+                            spent += value;
+                        } else if from.is_none() {
+                            from = sh;
+                        }
+                    }
+                }
+            }
+            let delta = received as i64 - spent as i64;
+            let time = if height > 0 {
+                Some(self.header_at(height as u64)?.1.time)
+            } else {
+                None
+            };
+            let fee = if coinbase || in_total < out_total {
+                None
+            } else {
+                Some(in_total - out_total)
+            };
+            let kind = if coinbase {
+                "mined"
+            } else if spent == 0 {
+                "received"
+            } else if received == out_total {
+                "self"
+            } else {
+                "sent"
+            };
+            rows.push(json!({
+                "txid": txid,
+                "height": height,
+                "time": time,
+                "delta": delta,
+                "fee": fee,
+                "size": size,
+                "kind": kind,
+                // where a payment went; a sender is known only by script hash
+                "to": if kind == "sent" { counterparty } else { None },
+                "from_known": from.is_some(),
+            }));
+        }
+        Ok(json!({ "total": total, "offset": offset, "txs": rows }))
     }
 
     fn mempool(&self) -> Result<Value> {

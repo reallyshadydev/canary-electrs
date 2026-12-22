@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""Canary block explorer: a small web server over canary-electrs.
+"""Canary block explorer and web wallet server over canary-electrs.
 
-It serves the static pages in ./static and a JSON API under /api/ that
-forwards to the `canary.*` methods of canary-electrs. It talks only to
-electrs (never to a node), holds no credentials, and only reads.
+It serves static pages and a JSON API under /api/ that forwards to the
+`canary.*` methods of canary-electrs. It talks only to electrs (never to a
+node) and holds no credentials.
 
-Usage:
+Explorer (read-only):
     canary_explorer.py [--listen 127.0.0.1:8095] [--electrum 127.0.0.1:50021]
+
+Web wallet (../wallet/static; adds POST /api/wallet/scan, /history and
+/broadcast, plus GET /api/wallet/pool for mining stats). Keys never reach the
+server: the page derives and signs in the browser and only sends addresses
+and signed transactions.
+    canary_explorer.py --wallet --static ../wallet/static --listen 127.0.0.1:8096
 
 Python 3.8+ standard library only.
 """
@@ -20,12 +26,20 @@ import re
 import socket
 import threading
 import time
+import urllib.error
 import urllib.request
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+mimetypes.add_type("application/wasm", ".wasm")
+mimetypes.add_type("text/javascript", ".js")
+HEX = re.compile(r"^(?:[0-9a-fA-F]{2})+$")
+MAX_BODY = 256 * 1024
+MAX_TX_HEX = 200_000
+WALLET_ADDRESSES = 200
+POOLS = ("canary-pplns", "canary-solo")
 HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
 ADDRESS = re.compile(r"^[a-z]{1,16}1[02-9ac-hj-np-z]{6,120}$")
 DIGITS = re.compile(r"^[0-9]{1,12}$")
@@ -146,11 +160,82 @@ def load_labels(path):
 
 
 class Api:
-    def __init__(self, electrum, node_explorer=None, labels=None):
+    def __init__(self, electrum, node_explorer=None, labels=None, pool_api=None):
         self.el = electrum
         self.node_explorer = node_explorer
         self.labels = labels or {}
+        self.pool_api = pool_api
         self.cache = Cache()
+
+    # -- wallet (POST bodies are JSON; addresses never go in a URL) ----------
+
+    @staticmethod
+    def wallet_addresses(body):
+        addrs = body.get("addresses")
+        if not isinstance(addrs, list) or not addrs or len(addrs) > WALLET_ADDRESSES:
+            raise ValueError(f"send 1 to {WALLET_ADDRESSES} addresses")
+        out = []
+        for a in addrs:
+            if not isinstance(a, str) or not ADDRESS.match(a.strip().lower()):
+                raise ValueError("not an address")
+            out.append(a.strip().lower())
+        return out
+
+    def wallet_post(self, path, body):
+        if path == "wallet/scan":
+            return self.el.call("canary.wallet", self.wallet_addresses(body))
+        if path == "wallet/history":
+            offset = body.get("offset", 0)
+            if not isinstance(offset, int) or not 0 <= offset <= 100000:
+                raise ValueError("offset must be a number")
+            return self.el.call("canary.wallet_history", self.wallet_addresses(body), offset, 25)
+        if path == "wallet/broadcast":
+            tx = body.get("hex")
+            if not isinstance(tx, str) or len(tx) > MAX_TX_HEX or not HEX.match(tx):
+                raise ValueError("send a signed transaction as hex")
+            return {"txid": self.el.call("blockchain.transaction.broadcast", tx.lower())}
+        raise LookupError("no such API path")
+
+    def pool_stats(self, address):
+        """Mining stats for a payout address from the local pool API (Miningcore)."""
+        if not self.pool_api:
+            return {"available": False}
+        def get(path):
+            with urllib.request.urlopen(self.pool_api + path, timeout=8) as res:
+                return json.loads(res.read(1_000_000))
+        def build():
+            pools = {p.get("id"): p for p in get("/api/pools").get("pools", [])}
+            out = []
+            for pid in POOLS:
+                info = pools.get(pid)
+                if not info:
+                    continue
+                try:
+                    miner = get(f"/api/pools/{pid}/miners/{address}")
+                except urllib.error.HTTPError:
+                    miner = {}
+                workers = ((miner.get("performance") or {}).get("workers") or {})
+                stats = info.get("poolStats") or {}
+                out.append({
+                    "pool": pid,
+                    "mode": (info.get("paymentProcessing") or {}).get("payoutScheme"),
+                    "fee": info.get("poolFeePercent"),
+                    "pool_hashrate": stats.get("poolHashrate"),
+                    "pool_miners": stats.get("connectedMiners"),
+                    "blocks": info.get("totalBlocks"),
+                    "hashrate": sum((w or {}).get("hashrate") or 0 for w in workers.values()),
+                    "workers": sorted(workers.keys())[:50],
+                    "pending_balance": miner.get("pendingBalance"),
+                    "total_paid": miner.get("totalPaid"),
+                    "today_paid": miner.get("todayPaid"),
+                    "last_payment": miner.get("lastPayment"),
+                    "pending_shares": miner.get("pendingShares"),
+                })
+            return {"available": True, "pools": out}
+        try:
+            return self.cached(f"pool:{address}", 30, build)
+        except (OSError, ValueError):
+            return {"available": False}
 
     def node_view(self):
         """The node's own read-only chain view (supply, alarm, honeypots, hashrate)."""
@@ -158,8 +243,16 @@ class Api:
             return None
         def fetch():
             url = f"http://{self.node_explorer[0]}:{self.node_explorer[1]}/api/explorer"
-            with urllib.request.urlopen(url, timeout=10) as res:
-                view = json.loads(res.read(2_000_000))
+            for attempt in range(5):
+                try:
+                    with urllib.request.urlopen(url, timeout=10) as res:
+                        view = json.loads(res.read(2_000_000))
+                    break
+                except OSError:
+                    # the node's small HTTP server can reset a connection; ask again
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.1 * (attempt + 1))
             keep = ("supply", "ladder", "honeypots", "hashrate", "maturity", "height")
             return {k: view.get(k) for k in keep}
         try:
@@ -238,6 +331,11 @@ class Api:
             return self.cached(f"txs:{offset}", 5, lambda: self.el.call("canary.txs", int(offset)))
         if parts == ["labels"]:
             return self.labels
+        if parts == ["wallet", "pool"]:
+            address = (q("address", "") or "").strip().lower()
+            if not ADDRESS.match(address):
+                raise ValueError("not an address")
+            return self.pool_stats(address)
         if parts == ["mempool"]:
             return self.cached("mempool", 3, lambda: self.el.call("canary.mempool"))
         if parts == ["search"]:
@@ -248,27 +346,45 @@ class Api:
         raise LookupError("no such API path")
 
 
-def fingerprinted_index():
-    """index.html with ?v=<content hash> on its script and stylesheet links, so
-    a CDN cache never pairs a new page with an old script."""
-    with open(os.path.join(STATIC, "index.html"), encoding="utf-8") as f:
+def fingerprinted_index(static):
+    """index.html with ?v=<content hash> on every quoted reference to a file in
+    the static folder (scripts, styles, the wasm core), so a CDN cache never
+    pairs a new page with an old asset."""
+    with open(os.path.join(static, "index.html"), encoding="utf-8") as f:
         html = f.read()
-    for name in ("app.js", "style.css"):
-        with open(os.path.join(STATIC, name), "rb") as f:
+    for name in sorted(os.listdir(static)):
+        path = os.path.join(static, name)
+        if name == "index.html" or not os.path.isfile(path) or f'"{name}"' not in html:
+            continue
+        with open(path, "rb") as f:
             tag = hashlib.sha256(f.read()).hexdigest()[:12]
         html = html.replace(f'"{name}"', f'"{name}?v={tag}"')
     return html.encode()
 
 
-SECURITY_HEADERS = {
-    "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
-    "X-Content-Type-Options": "nosniff",
-    "Referrer-Policy": "no-referrer",
-    "X-Frame-Options": "DENY",
-}
+EXPLORER_CSP = "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+# The wallet runs its WebAssembly core in workers; nothing else is allowed in.
+WALLET_CSP = "default-src 'none'; img-src 'self' data:; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 
 
-def make_handler(api, limiter, trust_proxy, index_html):
+def security_headers(wallet):
+    headers = {
+        "Content-Security-Policy": WALLET_CSP if wallet else EXPLORER_CSP,
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "X-Frame-Options": "DENY",
+    }
+    if wallet:
+        headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+        headers["Cross-Origin-Opener-Policy"] = "same-origin"
+        headers["Cross-Origin-Resource-Policy"] = "same-origin"
+    return headers
+
+
+def make_handler(api, limiter, trust_proxy, index_html, static=STATIC, wallet=False):
+    headers_out = security_headers(wallet)
+    broadcast_limiter = RateLimit(rate=0.5, burst=6)
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "canary-explorer"
         sys_version = ""
@@ -287,7 +403,7 @@ def make_handler(api, limiter, trust_proxy, index_html):
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", cache)
-            for k, v in SECURITY_HEADERS.items():
+            for k, v in headers_out.items():
                 self.send_header(k, v)
             self.end_headers()
             if self.command != "HEAD":
@@ -317,7 +433,7 @@ def make_handler(api, limiter, trust_proxy, index_html):
                 return self.send(200, index_html, "text/html; charset=utf-8", "no-cache")
             if "/" in name or name.startswith("."):
                 return self.send(404, b"not found", "text/plain")
-            path = os.path.join(STATIC, name)
+            path = os.path.join(static, name)
             if not os.path.isfile(path):
                 return self.send(404, b"not found", "text/plain")
             with open(path, "rb") as f:
@@ -326,9 +442,43 @@ def make_handler(api, limiter, trust_proxy, index_html):
             self.send(200, body, ctype, "public, max-age=300" if name != "index.html" else "no-cache")
 
         def do_POST(self):
-            self.send(405, b"read-only", "text/plain")
+            url = urlparse(self.path)
+            if not wallet or not url.path.startswith("/api/wallet/"):
+                return self.send(405, b"read-only", "text/plain")
+            ip = self.client_ip()
+            if not limiter.allow(ip):
+                return self.send_json(429, {"error": "too many requests, slow down"})
+            path = url.path[5:]
+            if path == "wallet/broadcast" and not broadcast_limiter.allow(ip):
+                return self.send_json(429, {"error": "too many sends in a row; wait a few seconds"})
+            # JSON only: a cross-site form cannot send this without a preflight
+            if (self.headers.get("Content-Type") or "").split(";")[0].strip() != "application/json":
+                return self.send_json(415, {"error": "send JSON"})
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                length = -1
+            if not 0 < length <= MAX_BODY:
+                return self.send_json(413, {"error": "request too large"})
+            try:
+                try:
+                    body = json.loads(self.rfile.read(length))
+                except ValueError:
+                    raise ValueError("the request is not valid JSON") from None
+                if not isinstance(body, dict):
+                    raise ValueError("send a JSON object")
+                return self.send_json(200, api.wallet_post(path, body))
+            except LookupError as e:
+                return self.send_json(404, {"error": str(e)})
+            except (ValueError, ElectrumError) as e:
+                return self.send_json(400, {"error": str(e)})
+            except Exception:
+                return self.send_json(503, {"error": "the wallet backend is not reachable"})
 
-        do_PUT = do_DELETE = do_PATCH = do_POST
+        def do_PUT(self):
+            self.send(405, b"not allowed", "text/plain")
+
+        do_DELETE = do_PATCH = do_PUT
 
     return Handler
 
@@ -347,12 +497,23 @@ def main():
     parser.add_argument("--labels", default=None, help="JSON file of address labels")
     parser.add_argument("--trust-proxy", action="store_true",
                         help="use X-Real-IP from a local reverse proxy for rate limits")
+    parser.add_argument("--static", default=STATIC, help="folder of pages to serve")
+    parser.add_argument("--wallet", action="store_true",
+                        help="web wallet mode: wallet CSP and the POST /api/wallet/* endpoints")
+    parser.add_argument("--pool-api", default=None,
+                        help="base URL of a Miningcore API for wallet mining stats, e.g. http://127.0.0.1:4000")
     args = parser.parse_args()
     node = addr(args.node_explorer) if args.node_explorer else None
-    api = Api(Electrum(addr(args.electrum)), node, load_labels(args.labels))
-    server = ThreadingHTTPServer(addr(args.listen), make_handler(api, RateLimit(), args.trust_proxy, fingerprinted_index()))
+    pool_api = args.pool_api.rstrip("/") if args.pool_api else None
+    if pool_api and not re.match(r"^https?://[^/]+$", pool_api):
+        parser.error("--pool-api is a base URL like http://127.0.0.1:4000")
+    static = os.path.abspath(args.static)
+    api = Api(Electrum(addr(args.electrum)), node, load_labels(args.labels), pool_api)
+    handler = make_handler(api, RateLimit(), args.trust_proxy, fingerprinted_index(static), static, args.wallet)
+    server = ThreadingHTTPServer(addr(args.listen), handler)
     server.daemon_threads = True
-    print(f"canary explorer on http://{args.listen}/ using electrs at {args.electrum}", flush=True)
+    kind = "wallet" if args.wallet else "explorer"
+    print(f"canary {kind} on http://{args.listen}/ using electrs at {args.electrum}", flush=True)
     server.serve_forever()
 
 
