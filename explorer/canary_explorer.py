@@ -11,6 +11,7 @@ Usage:
 Python 3.8+ standard library only.
 """
 import argparse
+import hashlib
 import json
 import mimetypes
 import os
@@ -247,6 +248,18 @@ class Api:
         raise LookupError("no such API path")
 
 
+def fingerprinted_index():
+    """index.html with ?v=<content hash> on its script and stylesheet links, so
+    a CDN cache never pairs a new page with an old script."""
+    with open(os.path.join(STATIC, "index.html"), encoding="utf-8") as f:
+        html = f.read()
+    for name in ("app.js", "style.css"):
+        with open(os.path.join(STATIC, name), "rb") as f:
+            tag = hashlib.sha256(f.read()).hexdigest()[:12]
+        html = html.replace(f'"{name}"', f'"{name}?v={tag}"')
+    return html.encode()
+
+
 SECURITY_HEADERS = {
     "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
     "X-Content-Type-Options": "nosniff",
@@ -255,7 +268,7 @@ SECURITY_HEADERS = {
 }
 
 
-def make_handler(api, limiter, trust_proxy):
+def make_handler(api, limiter, trust_proxy, index_html):
     class Handler(BaseHTTPRequestHandler):
         server_version = "canary-explorer"
         sys_version = ""
@@ -300,6 +313,8 @@ def make_handler(api, limiter, trust_proxy):
                 except Exception:
                     return self.send_json(503, {"error": "the explorer backend is not reachable"})
             name = "index.html" if url.path in ("/", "") else url.path.lstrip("/")
+            if name == "index.html":
+                return self.send(200, index_html, "text/html; charset=utf-8", "no-cache")
             if "/" in name or name.startswith("."):
                 return self.send(404, b"not found", "text/plain")
             path = os.path.join(STATIC, name)
@@ -335,7 +350,7 @@ def main():
     args = parser.parse_args()
     node = addr(args.node_explorer) if args.node_explorer else None
     api = Api(Electrum(addr(args.electrum)), node, load_labels(args.labels))
-    server = ThreadingHTTPServer(addr(args.listen), make_handler(api, RateLimit(), args.trust_proxy))
+    server = ThreadingHTTPServer(addr(args.listen), make_handler(api, RateLimit(), args.trust_proxy, fingerprinted_index()))
     server.daemon_threads = True
     print(f"canary explorer on http://{args.listen}/ using electrs at {args.electrum}", flush=True)
     server.serve_forever()
