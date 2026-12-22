@@ -156,7 +156,7 @@ td.num, th.num { text-align: right; white-space: nowrap; }
 .chart .bar { fill: var(--series); }
 .chart .bar.hot { fill-opacity: .75; }
 .chart .ref { stroke: var(--ink-2); stroke-width: 1.5; stroke-dasharray: 6 4; }
-.chart .ref-label { fill: var(--ink-2); font-size: 11px; }
+.chart .ref-label { fill: var(--ink-2); font-size: 11px; paint-order: stroke; stroke: var(--chart-surface); stroke-width: 4px; stroke-linejoin: round; }
 .chart .cross { stroke: var(--ink-2); stroke-width: 1; }
 .chart .dot { fill: var(--series); stroke: var(--chart-surface); stroke-width: 2; }
 .chart .hit { fill: transparent; cursor: crosshair; }
