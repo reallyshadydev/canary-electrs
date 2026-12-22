@@ -17,6 +17,7 @@ and signed transactions.
 Python 3.8+ standard library only.
 """
 import argparse
+import base64
 import hashlib
 import json
 import mimetypes
@@ -24,6 +25,7 @@ import os
 import queue
 import re
 import socket
+import struct
 import threading
 import time
 import urllib.error
@@ -374,6 +376,230 @@ def fingerprinted_index(static):
     return html.encode()
 
 
+# ---------------------------------------------------------------------------
+# Browser mining: a WebSocket <-> stratum bridge.
+#
+# Browsers cannot open a raw TCP stratum connection, so the wallet page opens
+# a WebSocket to /stratum/<pool> and this relays it, one JSON message per
+# frame, to the pool's stratum port on localhost (one line per message there).
+# Only the three calls a miner makes go through. The pool sees every bridged
+# miner as 127.0.0.1, which it never bans, so the bridge does the policing:
+# connections per IP, message rate and size, and a 10-minute ban for an IP
+# whose shares the pool keeps rejecting (the pool's own rule: 50% of 50).
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+STRATUM_CALLS = {"mining.subscribe", "mining.authorize", "mining.submit"}
+WS_MAX_FRAME = 16 * 1024
+POOL_MAX_LINE = 256 * 1024
+
+
+class StratumBridge:
+    def __init__(self, pools, per_ip=12, total=500, ban_seconds=600):
+        self.pools = pools  # {"pplns": (host, port), "solo": (host, port)}
+        self.per_ip, self.total, self.ban_seconds = per_ip, total, ban_seconds
+        self.lock = threading.Lock()
+        self.open = {}
+        self.count = 0
+        self.results = {}  # ip -> [results, rejects]
+        self.banned = {}  # ip -> until
+
+    def admit(self, ip):
+        now = time.monotonic()
+        with self.lock:
+            if self.banned.get(ip, 0) > now:
+                return "too many rejected shares from your network; try again in a few minutes"
+            if self.count >= self.total:
+                return "the browser pool is full right now; try again later"
+            if self.open.get(ip, 0) >= self.per_ip:
+                return f"at most {self.per_ip} browser miners per network"
+            self.open[ip] = self.open.get(ip, 0) + 1
+            self.count += 1
+            return None
+
+    def release(self, ip):
+        with self.lock:
+            self.count -= 1
+            left = self.open.get(ip, 1) - 1
+            if left > 0:
+                self.open[ip] = left
+            else:
+                self.open.pop(ip, None)
+
+    def record(self, ip, accepted):
+        """Count a share result; True when this IP is now banned."""
+        with self.lock:
+            seen = self.results.setdefault(ip, [0, 0])
+            seen[0] += 1
+            seen[1] += 0 if accepted else 1
+            if seen[0] >= 50:
+                bad = seen[1] * 2 >= seen[0]
+                self.results[ip] = [0, 0]
+                if bad:
+                    self.banned[ip] = time.monotonic() + self.ban_seconds
+                    return True
+            if len(self.banned) > 10000:
+                now = time.monotonic()
+                self.banned = {k: v for k, v in self.banned.items() if v > now}
+            return False
+
+
+class WebSocket:
+    """Just enough RFC 6455 for the bridge: text, ping/pong, close."""
+
+    def __init__(self, sock, rfile):
+        self.sock, self.rfile = sock, rfile
+        self.send_lock = threading.Lock()
+
+    def _read(self, n):
+        data = self.rfile.read(n)
+        if data is None or len(data) < n:
+            raise ConnectionError("closed")
+        return data
+
+    def recv(self):
+        """Next text message (str), or None when the browser closed."""
+        while True:
+            b0, b1 = self._read(2)
+            fin, opcode, masked, length = b0 & 0x80, b0 & 0x0F, b1 & 0x80, b1 & 0x7F
+            if b0 & 0x70 or not masked:
+                raise ValueError("bad frame")
+            if length == 126:
+                length = struct.unpack("!H", self._read(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._read(8))[0]
+            if length > WS_MAX_FRAME:
+                raise ValueError("frame too large")
+            mask = self._read(4)
+            data = bytearray(self._read(length))
+            for i in range(length):
+                data[i] ^= mask[i & 3]
+            if opcode == 8:
+                return None
+            if opcode == 9:
+                self.send(bytes(data), opcode=10)
+                continue
+            if opcode == 10:
+                continue
+            if opcode != 1 or not fin:
+                raise ValueError("only whole text messages")
+            return data.decode("utf-8")
+
+    def send(self, payload, opcode=1):
+        if isinstance(payload, str):
+            payload = payload.encode("utf-8")
+        n = len(payload)
+        if n < 126:
+            head = struct.pack("!BB", 0x80 | opcode, n)
+        elif n < 65536:
+            head = struct.pack("!BBH", 0x80 | opcode, 126, n)
+        else:
+            head = struct.pack("!BBQ", 0x80 | opcode, 127, n)
+        with self.send_lock:
+            self.sock.sendall(head + payload)
+
+    def close(self, code=1000, reason=""):
+        try:
+            self.send(struct.pack("!H", code) + reason.encode()[:120], opcode=8)
+        except OSError:
+            pass
+
+
+def stratum_message(text):
+    """Checks one browser message; returns the JSON line for the pool."""
+    msg = json.loads(text)
+    if not isinstance(msg, dict) or msg.get("method") not in STRATUM_CALLS:
+        raise ValueError("not a mining call")
+    if not isinstance(msg.get("id"), int) or not 0 <= msg["id"] < 2**31:
+        raise ValueError("bad id")
+    params = msg.get("params")
+    if not isinstance(params, list) or len(params) > 4 or not all(isinstance(p, str) and len(p) <= 4096 for p in params):
+        raise ValueError("bad params")
+    return json.dumps({"id": msg["id"], "method": msg["method"], "params": params}) + "\n", msg
+
+
+def run_bridge(handler, bridge, pool, ip):
+    """Serve one upgraded connection until either side goes away."""
+    ws = WebSocket(handler.connection, handler.rfile)
+    try:
+        upstream = socket.create_connection(bridge.pools[pool], timeout=10)
+    except OSError:
+        ws.close(1011, "the pool is not reachable")
+        return
+    upstream.settimeout(10)
+    handler.connection.settimeout(150)
+    submits = set()
+    done = threading.Event()
+
+    def pool_to_browser():
+        reader = upstream.makefile("rb")
+        last_ping = time.monotonic()
+        try:
+            while not done.is_set():
+                if time.monotonic() - last_ping > 25:
+                    # the browser answers with a pong, which keeps both the
+                    # browser side and Cloudflare's 100 s idle limit happy
+                    ws.send(b"", opcode=9)
+                    last_ping = time.monotonic()
+                try:
+                    line = reader.readline(POOL_MAX_LINE)
+                except socket.timeout:
+                    continue
+                if not line:
+                    break
+                text = line.decode("utf-8", "replace").strip()
+                if not text:
+                    continue
+                try:
+                    reply = json.loads(text)
+                except ValueError:
+                    continue
+                if isinstance(reply, dict) and reply.get("id") in submits:
+                    submits.discard(reply["id"])
+                    if bridge.record(ip, reply.get("result") is True):
+                        ws.send(text)
+                        ws.close(1008, "too many rejected shares; banned for 10 minutes")
+                        break
+                ws.send(text)
+        except (OSError, ConnectionError):
+            pass
+        finally:
+            done.set()
+            try:
+                handler.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    reader_thread = threading.Thread(target=pool_to_browser, daemon=True)
+    reader_thread.start()
+    bucket = RateLimit(rate=2.0, burst=20)
+    try:
+        while not done.is_set():
+            text = ws.recv()
+            if text is None:
+                break
+            if not bucket.allow("x"):
+                ws.close(1008, "too many messages")
+                break
+            line, msg = stratum_message(text)
+            if msg["method"] == "mining.submit":
+                if len(submits) > 200:
+                    submits.clear()
+                submits.add(msg["id"])
+            upstream.sendall(line.encode())
+    except (ValueError, UnicodeDecodeError):
+        ws.close(1003, "not a mining message")
+    except (OSError, ConnectionError):
+        pass
+    finally:
+        done.set()
+        for s in (upstream,):
+            try:
+                s.close()
+            except OSError:
+                pass
+        reader_thread.join(timeout=2)
+
+
 EXPLORER_CSP = "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 # The wallet runs its WebAssembly core in workers; nothing else is allowed in.
 WALLET_CSP = "default-src 'none'; img-src 'self' data:; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
@@ -393,7 +619,7 @@ def security_headers(wallet):
     return headers
 
 
-def make_handler(api, limiter, trust_proxy, index_html, static=STATIC, wallet=False):
+def make_handler(api, limiter, trust_proxy, index_html, static=STATIC, wallet=False, bridge=None):
     headers_out = security_headers(wallet)
     broadcast_limiter = RateLimit(rate=0.5, burst=6)
 
@@ -416,6 +642,11 @@ def make_handler(api, limiter, trust_proxy, index_html, static=STATIC, wallet=Fa
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", cache)
             for k, v in headers_out.items():
+                if k == "Content-Security-Policy" and bridge:
+                    # the mining WebSocket back to this same host
+                    host = self.headers.get("Host") or ""
+                    if re.match(r"^[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?$", host):
+                        v = v.replace("connect-src 'self'", f"connect-src 'self' wss://{host} ws://{host}")
                 self.send_header(k, v)
             self.end_headers()
             if self.command != "HEAD":
@@ -429,6 +660,8 @@ def make_handler(api, limiter, trust_proxy, index_html, static=STATIC, wallet=Fa
 
         def do_GET(self):
             url = urlparse(self.path)
+            if bridge and url.path.startswith("/stratum/"):
+                return self.stratum(url.path[len("/stratum/"):])
             if url.path.startswith("/api/"):
                 if not limiter.allow(self.client_ip()):
                     return self.send_json(429, {"error": "too many requests, slow down"})
@@ -452,6 +685,31 @@ def make_handler(api, limiter, trust_proxy, index_html, static=STATIC, wallet=Fa
                 body = f.read()
             ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
             self.send(200, body, ctype, "public, max-age=300" if name != "index.html" else "no-cache")
+
+        def stratum(self, pool):
+            if pool not in bridge.pools:
+                return self.send(404, b"not found", "text/plain")
+            key = self.headers.get("Sec-WebSocket-Key") or ""
+            if (self.headers.get("Upgrade") or "").lower() != "websocket" or self.headers.get("Sec-WebSocket-Version") != "13" \
+                    or not re.match(r"^[A-Za-z0-9+/]{22}==$", key):
+                return self.send(400, b"WebSocket only", "text/plain")
+            # only the wallet's own pages: no mining from other sites' scripts
+            origin = urlparse(self.headers.get("Origin") or "")
+            if not origin.netloc or origin.netloc != (self.headers.get("Host") or ""):
+                return self.send(403, b"wrong origin", "text/plain")
+            ip = self.client_ip()
+            refused = bridge.admit(ip)
+            if refused:
+                return self.send_json(429, {"error": refused})
+            try:
+                accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+                self.wfile.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                                  f"Sec-WebSocket-Accept: {accept}\r\n\r\n").encode())
+                self.wfile.flush()
+                self.close_connection = True
+                run_bridge(self, bridge, pool, ip)
+            finally:
+                bridge.release(ip)
 
         def do_POST(self):
             url = urlparse(self.path)
@@ -512,6 +770,10 @@ def main():
     parser.add_argument("--static", default=STATIC, help="folder of pages to serve")
     parser.add_argument("--wallet", action="store_true",
                         help="web wallet mode: wallet CSP and the POST /api/wallet/* endpoints")
+    parser.add_argument("--stratum-pplns", default=None,
+                        help="host:port of the PPLNS stratum port, to let the wallet page mine (WebSocket /stratum/pplns)")
+    parser.add_argument("--stratum-solo", default=None,
+                        help="host:port of the SOLO stratum port (WebSocket /stratum/solo)")
     parser.add_argument("--pool-api", default=None,
                         help="base URL of a Miningcore API for wallet mining stats, e.g. http://127.0.0.1:4000")
     args = parser.parse_args()
@@ -521,7 +783,9 @@ def main():
         parser.error("--pool-api is a base URL like http://127.0.0.1:4000")
     static = os.path.abspath(args.static)
     api = Api(Electrum(addr(args.electrum)), node, load_labels(args.labels), pool_api)
-    handler = make_handler(api, RateLimit(), args.trust_proxy, fingerprinted_index(static), static, args.wallet)
+    pools = {name: addr(v) for name, v in (("pplns", args.stratum_pplns), ("solo", args.stratum_solo)) if v}
+    bridge = StratumBridge(pools) if pools else None
+    handler = make_handler(api, RateLimit(), args.trust_proxy, fingerprinted_index(static), static, args.wallet, bridge)
     server = ThreadingHTTPServer(addr(args.listen), handler)
     server.daemon_threads = True
     kind = "wallet" if args.wallet else "explorer"
