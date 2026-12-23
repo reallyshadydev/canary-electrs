@@ -236,6 +236,7 @@ class Api:
                     "fee": info.get("poolFeePercent"),
                     "pool_hashrate": stats.get("poolHashrate"),
                     "pool_miners": stats.get("connectedMiners"),
+                    "network_hashrate": (info.get("networkStats") or {}).get("networkHashrate"),
                     "blocks": info.get("totalBlocks"),
                     "hashrate": sum((w or {}).get("hashrate") or 0 for w in workers.values()),
                     "workers": sorted(workers.keys())[:50],
